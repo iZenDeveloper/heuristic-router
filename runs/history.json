@@ -1,0 +1,809 @@
+{
+  "baseline": {
+    "name": "token_threshold_baseline",
+    "description": "Naive prompt_tokens thresholds (<250 cheap, <1000 mid, else strong).",
+    "loc": 12,
+    "dev": {
+      "split": "dev",
+      "router": "/home/antigravity/heuristic-router/router.py",
+      "n_records": 500,
+      "loc": 12,
+      "avg_score": 0.1884,
+      "quality_pass_rate": 0.514,
+      "cost_savings_pct": 74.53,
+      "tier_dist": {
+        "cheap": 37.6,
+        "mid": 56.8,
+        "strong": 5.6
+      },
+      "tier_counts": {
+        "cheap": 188,
+        "mid": 284,
+        "strong": 28
+      },
+      "sla_violation_rate": 0.038,
+      "sla_violations": 19,
+      "err_violation_rate": 0.064,
+      "err_violations": 32,
+      "avg_latency_ms": 0.00016,
+      "p95_latency_ms": 0.00025
+    },
+    "val": {
+      "split": "val",
+      "router": "/home/antigravity/heuristic-router/router.py",
+      "n_records": 300,
+      "loc": 12,
+      "avg_score": 0.267063,
+      "quality_pass_rate": 0.536667,
+      "cost_savings_pct": 71.73,
+      "tier_dist": {
+        "cheap": 35.33,
+        "mid": 57.33,
+        "strong": 7.33
+      },
+      "tier_counts": {
+        "cheap": 106,
+        "mid": 172,
+        "strong": 22
+      },
+      "sla_violation_rate": 0.033333,
+      "sla_violations": 10,
+      "err_violation_rate": 0.046667,
+      "err_violations": 14,
+      "avg_latency_ms": 0.00016,
+      "p95_latency_ms": 0.00024
+    },
+    "dev_val_gap": -0.078663
+  },
+  "rounds": [
+    {
+      "round": 1,
+      "diagnosis": "Baseline ignores current_error_rate (32/500 outages, -3.0 penalty), sla_max_ms (19/500 SLA breaches, -2.0 penalty), history_turns, code/json flag, and prompt complexity; only 5.6% routed to strong while long summaries over-route to strong.",
+      "candidates": [
+        {
+          "name": "r1_cand_a",
+          "pytest_ok": true,
+          "eligible": true,
+          "overfit_rejected": false,
+          "dev_val_gap": -0.002087,
+          "loc": 62,
+          "dev": {
+            "split": "dev",
+            "router": "/home/antigravity/heuristic-router/router.py",
+            "n_records": 500,
+            "loc": 62,
+            "avg_score": 0.538194,
+            "quality_pass_rate": 0.652,
+            "cost_savings_pct": 58.01,
+            "tier_dist": {
+              "cheap": 34.4,
+              "mid": 40.2,
+              "strong": 25.4
+            },
+            "tier_counts": {
+              "cheap": 172,
+              "mid": 201,
+              "strong": 127
+            },
+            "sla_violation_rate": 0.004,
+            "sla_violations": 2,
+            "err_violation_rate": 0.0,
+            "err_violations": 0,
+            "avg_latency_ms": 0.00636,
+            "p95_latency_ms": 0.01518
+          },
+          "val": {
+            "split": "val",
+            "router": "/home/antigravity/heuristic-router/router.py",
+            "n_records": 300,
+            "loc": 62,
+            "avg_score": 0.540281,
+            "quality_pass_rate": 0.656667,
+            "cost_savings_pct": 57.0,
+            "tier_dist": {
+              "cheap": 31.33,
+              "mid": 42.33,
+              "strong": 26.33
+            },
+            "tier_counts": {
+              "cheap": 94,
+              "mid": 127,
+              "strong": 79
+            },
+            "sla_violation_rate": 0.003333,
+            "sla_violations": 1,
+            "err_violation_rate": 0.0,
+            "err_violations": 0,
+            "avg_latency_ms": 0.00603,
+            "p95_latency_ms": 0.01384
+          },
+          "diff_from_prev": "--- router_r0.py\n+++ r1_cand_a.py\n@@ -1,12 +1,62 @@\n-\"\"\"Phase 1 baseline router using simple prompt token thresholds.\"\"\"\n+\"\"\"Round 1 Candidate A: strict error filter + fixed SLA thresholds + rule cascade.\"\"\"\n \n-from schema import RequestContext, Tier\n+from schema import TIERS, RequestContext, Tier\n+\n+ERR_LIMIT = 0.1\n+RANK: dict[Tier, int] = {\"cheap\": 0, \"mid\": 1, \"strong\": 2}\n+\n+\n+def _sla_ok(tier: Tier, sla_max_ms: int) -> bool:\n+    if tier == \"strong\":\n+        return sla_max_ms >= 2200\n+    if tier == \"mid\":\n+        return sla_max_ms >= 900\n+    return True\n+\n+\n+def _pick_desired(ctx: RequestContext) -> Tier:\n+    text = ctx.prompt_text.lower()\n+    is_summary = any(k in text for k in (\"summarize\", \"tl;dr\", \"bullet\", \"t\u00f3m t\u1eaft\", \"action headlines\"))\n+    if is_summary and ctx.history_turns <= 2 and not ctx.has_code_or_json:\n+        return \"cheap\"\n+\n+    if ctx.history_turns >= 7:\n+        return \"strong\"\n+    if ctx.has_code_or_json and ctx.prompt_tokens >= 300:\n+        return \"strong\"\n+    if any(k in text for k in (\"prove\", \"deadlock\", \"race condition\", \"strict\", \"schema\", \"clauses\", \"exception\", \"ch\u1ee9ng minh\", \"ngo\u1ea1i l\u1ec7\")):\n+        return \"strong\"\n+\n+    if ctx.history_turns >= 3 or ctx.has_code_or_json:\n+        return \"mid\"\n+    if ctx.prompt_tokens >= 180 and ctx.user_tier == \"paid\":\n+        return \"mid\"\n+    if ctx.prompt_tokens >= 260:\n+        return \"mid\"\n+    return \"cheap\"\n \n \n def route(ctx: RequestContext) -> Tier:\n-    \"\"\"Route strictly by prompt_tokens as an intentionally naive baseline.\"\"\"\n-    if ctx.prompt_tokens < 250:\n-        return \"cheap\"\n-    if ctx.prompt_tokens < 1000:\n-        return \"mid\"\n-    return \"strong\"\n+    desired = _pick_desired(ctx)\n+    rates = ctx.current_error_rate\n+\n+    feasible = [\n+        t for t in TIERS\n+        if rates.get(t, 0.0) <= ERR_LIMIT and _sla_ok(t, ctx.sla_max_ms)\n+    ]\n+    if desired in feasible:\n+        return desired\n+\n+    if feasible:\n+        # Prefer closest tier at or above desired; otherwise highest feasible tier below.\n+        desired_r = RANK[desired]\n+        above = [t for t in feasible if RANK[t] >= desired_r]\n+        if above:\n+            return min(above, key=lambda t: RANK[t])\n+        return max(feasible, key=lambda t: RANK[t])\n+\n+    # Fallback: prioritize avoiding error-rate outage (>0.1), then lowest latency tier.\n+    healthy = [t for t in TIERS if rates.get(t, 0.0) <= ERR_LIMIT]\n+    if healthy:\n+        return min(healthy, key=lambda t: RANK[t])\n+    return min(TIERS, key=lambda t: (rates.get(t, 1.0), RANK[t]))\n"
+        },
+        {
+          "name": "r1_cand_b",
+          "pytest_ok": true,
+          "eligible": true,
+          "overfit_rejected": false,
+          "dev_val_gap": -0.00035,
+          "loc": 88,
+          "dev": {
+            "split": "dev",
+            "router": "/home/antigravity/heuristic-router/router.py",
+            "n_records": 500,
+            "loc": 88,
+            "avg_score": 0.564212,
+            "quality_pass_rate": 0.684,
+            "cost_savings_pct": 56.12,
+            "tier_dist": {
+              "cheap": 29.6,
+              "mid": 43.6,
+              "strong": 26.8
+            },
+            "tier_counts": {
+              "cheap": 148,
+              "mid": 218,
+              "strong": 134
+            },
+            "sla_violation_rate": 0.004,
+            "sla_violations": 2,
+            "err_violation_rate": 0.0,
+            "err_violations": 0,
+            "avg_latency_ms": 0.30275,
+            "p95_latency_ms": 1.07464
+          },
+          "val": {
+            "split": "val",
+            "router": "/home/antigravity/heuristic-router/router.py",
+            "n_records": 300,
+            "loc": 88,
+            "avg_score": 0.564562,
+            "quality_pass_rate": 0.686667,
+            "cost_savings_pct": 54.76,
+            "tier_dist": {
+              "cheap": 25.33,
+              "mid": 47.33,
+              "strong": 27.33
+            },
+            "tier_counts": {
+              "cheap": 76,
+              "mid": 142,
+              "strong": 82
+            },
+            "sla_violation_rate": 0.003333,
+            "sla_violations": 1,
+            "err_violation_rate": 0.0,
+            "err_violations": 0,
+            "avg_latency_ms": 0.33828,
+            "p95_latency_ms": 1.09491
+          },
+          "diff_from_prev": "--- router_r0.py\n+++ r1_cand_b.py\n@@ -1,12 +1,88 @@\n-\"\"\"Phase 1 baseline router using simple prompt token thresholds.\"\"\"\n+\"\"\"Round 1 Candidate B: token-aware SLA latency guard + weighted complexity score.\"\"\"\n \n-from schema import RequestContext, Tier\n+import re\n+\n+from schema import TIERS, RequestContext, Tier\n+\n+ERR_LIMIT = 0.1\n+# Generic multi-tier LLM serving estimates (base ms, per-token slope, jitter buffer).\n+LAT_BASE: dict[Tier, float] = {\"cheap\": 220.0, \"mid\": 580.0, \"strong\": 1400.0}\n+LAT_SLOPE: dict[Tier, float] = {\"cheap\": 0.05, \"mid\": 0.12, \"strong\": 0.25}\n+LAT_BUFFER = 1.25\n+RANK: dict[Tier, int] = {\"cheap\": 0, \"mid\": 1, \"strong\": 2}\n+\n+HARD_RE = re.compile(\n+    r\"(deadlock|race condition|memory leak|invariant|prove|proof|theorem|\"\n+    r\"optimization|queueing|strict|nested|cross-field|contradict|\"\n+    r\"overlapping|precedence|liability|ch\u1ee9ng minh|b\u1ea5t bi\u1ebfn|ngo\u1ea1i l\u1ec7|ph\u1ea3n v\u00ed d\u1ee5|t\u1ed1i \u01b0u)\",\n+    re.IGNORECASE,\n+)\n+EASY_RE = re.compile(\n+    r\"(summarize|condense|tl;dr|bullet|translate|grammar|sentiment|\"\n+    r\"what does|explain .* simple|beginner|t\u00f3m t\u1eaft|d\u1ecbch|ng\u1eafn g\u1ecdn)\",\n+    re.IGNORECASE,\n+)\n+MED_RE = re.compile(\n+    r\"(email|extract|parse|sql|python|typescript|refactor|checklist|comparison|\"\n+    r\"vi\u1ebft email|k\u1ebf ho\u1ea1ch)\",\n+    re.IGNORECASE,\n+)\n+\n+\n+def _est_safe_lat(tier: Tier, prompt_tokens: int) -> float:\n+    return (LAT_BASE[tier] + LAT_SLOPE[tier] * prompt_tokens) * LAT_BUFFER\n+\n+\n+def _complexity_score(ctx: RequestContext) -> float:\n+    text = ctx.prompt_text\n+    score = min(ctx.prompt_tokens / 500.0, 1.4) * 0.55\n+\n+    if ctx.history_turns >= 7:\n+        score += 2.0\n+    elif ctx.history_turns >= 3:\n+        score += 0.85\n+\n+    if ctx.has_code_or_json:\n+        score += 0.80\n+    if ctx.user_tier == \"paid\":\n+        score += 0.30\n+\n+    hard_hits = len(HARD_RE.findall(text))\n+    med_hits = len(MED_RE.findall(text))\n+    easy_hits = len(EASY_RE.findall(text))\n+\n+    score += min(hard_hits, 4) * 1.10\n+    score += min(med_hits, 2) * 0.60\n+    score -= min(easy_hits, 3) * 0.90\n+    return score\n \n \n def route(ctx: RequestContext) -> Tier:\n-    \"\"\"Route strictly by prompt_tokens as an intentionally naive baseline.\"\"\"\n-    if ctx.prompt_tokens < 250:\n-        return \"cheap\"\n-    if ctx.prompt_tokens < 1000:\n-        return \"mid\"\n-    return \"strong\"\n+    c = _complexity_score(ctx)\n+    if c >= 2.2:\n+        desired: Tier = \"strong\"\n+    elif c >= 0.7:\n+        desired = \"mid\"\n+    else:\n+        desired = \"cheap\"\n+\n+    rates = ctx.current_error_rate\n+    feasible = [\n+        t for t in TIERS\n+        if rates.get(t, 0.0) <= ERR_LIMIT\n+        and _est_safe_lat(t, ctx.prompt_tokens) <= ctx.sla_max_ms\n+    ]\n+\n+    if desired in feasible:\n+        return desired\n+    if feasible:\n+        dr = RANK[desired]\n+        higher = [t for t in feasible if RANK[t] > dr]\n+        if higher:\n+            return min(higher, key=lambda t: RANK[t])\n+        return max(feasible, key=lambda t: RANK[t])\n+\n+    healthy = [t for t in TIERS if rates.get(t, 0.0) <= ERR_LIMIT]\n+    if healthy:\n+        return min(healthy, key=lambda t: _est_safe_lat(t, ctx.prompt_tokens))\n+    return min(TIERS, key=lambda t: (rates.get(t, 1.0), RANK[t]))\n"
+        },
+        {
+          "name": "r1_cand_c",
+          "pytest_ok": true,
+          "eligible": true,
+          "overfit_rejected": false,
+          "dev_val_gap": -0.004333,
+          "loc": 96,
+          "dev": {
+            "split": "dev",
+            "router": "/home/antigravity/heuristic-router/router.py",
+            "n_records": 500,
+            "loc": 96,
+            "avg_score": 0.54475,
+            "quality_pass_rate": 0.716,
+            "cost_savings_pct": 47.78,
+            "tier_dist": {
+              "cheap": 19.0,
+              "mid": 38.2,
+              "strong": 42.8
+            },
+            "tier_counts": {
+              "cheap": 95,
+              "mid": 191,
+              "strong": 214
+            },
+            "sla_violation_rate": 0.008,
+            "sla_violations": 4,
+            "err_violation_rate": 0.0,
+            "err_violations": 0,
+            "avg_latency_ms": 0.37326,
+            "p95_latency_ms": 1.33899
+          },
+          "val": {
+            "split": "val",
+            "router": "/home/antigravity/heuristic-router/router.py",
+            "n_records": 300,
+            "loc": 96,
+            "avg_score": 0.549083,
+            "quality_pass_rate": 0.726667,
+            "cost_savings_pct": 44.97,
+            "tier_dist": {
+              "cheap": 16.33,
+              "mid": 37.67,
+              "strong": 46.0
+            },
+            "tier_counts": {
+              "cheap": 49,
+              "mid": 113,
+              "strong": 138
+            },
+            "sla_violation_rate": 0.006667,
+            "sla_violations": 2,
+            "err_violation_rate": 0.0,
+            "err_violations": 0,
+            "avg_latency_ms": 0.41994,
+            "p95_latency_ms": 1.37121
+          },
+          "diff_from_prev": "--- router_r0.py\n+++ r1_cand_c.py\n@@ -1,12 +1,96 @@\n-\"\"\"Phase 1 baseline router using simple prompt token thresholds.\"\"\"\n+\"\"\"Round 1 Candidate C: expected-utility decision router over quality, cost, SLA, and outage.\"\"\"\n \n-from schema import RequestContext, Tier\n+import math\n+import re\n+\n+from schema import TIERS, RequestContext, Tier\n+\n+ERR_LIMIT = 0.1\n+# Generic cost ratios and latency expectations across small / medium / flagship API tiers.\n+NORM_COST: dict[Tier, float] = {\"cheap\": 0.03, \"mid\": 0.20, \"strong\": 1.00}\n+LAT_BASE: dict[Tier, float] = {\"cheap\": 200.0, \"mid\": 550.0, \"strong\": 1450.0}\n+LAT_SLOPE: dict[Tier, float] = {\"cheap\": 0.05, \"mid\": 0.12, \"strong\": 0.25}\n+LAT_SIGMA = 0.20\n+TIER_CENTER: dict[Tier, float] = {\"cheap\": -0.8, \"mid\": 1.0, \"strong\": 3.0}\n+\n+HARD_RE = re.compile(\n+    r\"(deadlock|race condition|memory leak|invariant|prove|proof|theorem|\"\n+    r\"optimization|queueing|strict|nested|schema|contradict|overlapping|\"\n+    r\"precedence|clause|waiver|exception|ch\u1ee9ng minh|b\u1ea5t bi\u1ebfn|ngo\u1ea1i l\u1ec7|ph\u1ea3n v\u00ed d\u1ee5|l\u1ed7i)\",\n+    re.IGNORECASE,\n+)\n+EASY_RE = re.compile(\n+    r\"(summarize|condense|tl;dr|bullet|translate|grammar|sentiment|\"\n+    r\"what does|beginner|simple|brief|t\u00f3m t\u1eaft|d\u1ecbch|ng\u1eafn)\",\n+    re.IGNORECASE,\n+)\n+MED_RE = re.compile(\n+    r\"(email|extract|parse|sql|python|typescript|refactor|checklist|table|\"\n+    r\"vi\u1ebft email|k\u1ebf ho\u1ea1ch|revision|follow-up)\",\n+    re.IGNORECASE,\n+)\n+\n+\n+def _sigmoid(x: float) -> float:\n+    if x >= 18.0:\n+        return 1.0\n+    if x <= -18.0:\n+        return 0.0\n+    return 1.0 / (1.0 + math.exp(-x))\n+\n+\n+def _norm_cdf(z: float) -> float:\n+    return 0.5 * (1.0 + math.erf(z / 1.4142135623730951))\n+\n+\n+def _estimate_difficulty(ctx: RequestContext) -> float:\n+    text = ctx.prompt_text\n+    hard_hits = len(HARD_RE.findall(text))\n+    med_hits = len(MED_RE.findall(text))\n+    easy_hits = len(EASY_RE.findall(text))\n+\n+    diff = 0.0\n+    if easy_hits > 0 and hard_hits == 0:\n+        diff -= 1.6\n+    if med_hits > 0 and hard_hits == 0:\n+        diff += 0.35\n+    if hard_hits > 0:\n+        diff += 1.5 + 0.35 * min(hard_hits, 4)\n+\n+    if ctx.history_turns >= 7:\n+        diff += 1.4\n+    elif ctx.history_turns >= 3:\n+        diff += 0.5\n+\n+    if ctx.has_code_or_json and easy_hits == 0:\n+        diff += 0.45\n+    if ctx.user_tier == \"paid\":\n+        diff += 0.25\n+\n+    diff += 0.3 * max(0.0, min(ctx.prompt_tokens - 250, 1200) / 1000.0)\n+    return diff\n+\n+\n+def _p_sla_breach(tier: Tier, prompt_tokens: int, sla_max_ms: int) -> float:\n+    if sla_max_ms <= 0:\n+        return 1.0\n+    mu = LAT_BASE[tier] + LAT_SLOPE[tier] * prompt_tokens\n+    z = (math.log(sla_max_ms) - math.log(mu)) / LAT_SIGMA\n+    return 1.0 - _norm_cdf(z)\n \n \n def route(ctx: RequestContext) -> Tier:\n-    \"\"\"Route strictly by prompt_tokens as an intentionally naive baseline.\"\"\"\n-    if ctx.prompt_tokens < 250:\n-        return \"cheap\"\n-    if ctx.prompt_tokens < 1000:\n-        return \"mid\"\n-    return \"strong\"\n+    diff = _estimate_difficulty(ctx)\n+    best_tier: Tier = \"cheap\"\n+    best_util = -1e18\n+\n+    for tier in TIERS:\n+        p_pass = _sigmoid(-1.6 * (diff - TIER_CENTER[tier]))\n+        p_breach = _p_sla_breach(tier, ctx.prompt_tokens, ctx.sla_max_ms)\n+        err_pen = 3.0 if ctx.current_error_rate.get(tier, 0.0) > ERR_LIMIT else 0.0\n+        util = p_pass - 0.3 * NORM_COST[tier] - 2.0 * p_breach - err_pen\n+        if util > best_util:\n+            best_util = util\n+            best_tier = tier\n+\n+    return best_tier\n"
+        }
+      ],
+      "selected": {
+        "name": "r1_cand_b",
+        "pytest_ok": true,
+        "eligible": true,
+        "overfit_rejected": false,
+        "dev_val_gap": -0.00035,
+        "loc": 88,
+        "dev": {
+          "split": "dev",
+          "router": "/home/antigravity/heuristic-router/router.py",
+          "n_records": 500,
+          "loc": 88,
+          "avg_score": 0.564212,
+          "quality_pass_rate": 0.684,
+          "cost_savings_pct": 56.12,
+          "tier_dist": {
+            "cheap": 29.6,
+            "mid": 43.6,
+            "strong": 26.8
+          },
+          "tier_counts": {
+            "cheap": 148,
+            "mid": 218,
+            "strong": 134
+          },
+          "sla_violation_rate": 0.004,
+          "sla_violations": 2,
+          "err_violation_rate": 0.0,
+          "err_violations": 0,
+          "avg_latency_ms": 0.30275,
+          "p95_latency_ms": 1.07464
+        },
+        "val": {
+          "split": "val",
+          "router": "/home/antigravity/heuristic-router/router.py",
+          "n_records": 300,
+          "loc": 88,
+          "avg_score": 0.564562,
+          "quality_pass_rate": 0.686667,
+          "cost_savings_pct": 54.76,
+          "tier_dist": {
+            "cheap": 25.33,
+            "mid": 47.33,
+            "strong": 27.33
+          },
+          "tier_counts": {
+            "cheap": 76,
+            "mid": 142,
+            "strong": 82
+          },
+          "sla_violation_rate": 0.003333,
+          "sla_violations": 1,
+          "err_violation_rate": 0.0,
+          "err_violations": 0,
+          "avg_latency_ms": 0.33828,
+          "p95_latency_ms": 1.09491
+        },
+        "diff_from_prev": "--- router_r0.py\n+++ r1_cand_b.py\n@@ -1,12 +1,88 @@\n-\"\"\"Phase 1 baseline router using simple prompt token thresholds.\"\"\"\n+\"\"\"Round 1 Candidate B: token-aware SLA latency guard + weighted complexity score.\"\"\"\n \n-from schema import RequestContext, Tier\n+import re\n+\n+from schema import TIERS, RequestContext, Tier\n+\n+ERR_LIMIT = 0.1\n+# Generic multi-tier LLM serving estimates (base ms, per-token slope, jitter buffer).\n+LAT_BASE: dict[Tier, float] = {\"cheap\": 220.0, \"mid\": 580.0, \"strong\": 1400.0}\n+LAT_SLOPE: dict[Tier, float] = {\"cheap\": 0.05, \"mid\": 0.12, \"strong\": 0.25}\n+LAT_BUFFER = 1.25\n+RANK: dict[Tier, int] = {\"cheap\": 0, \"mid\": 1, \"strong\": 2}\n+\n+HARD_RE = re.compile(\n+    r\"(deadlock|race condition|memory leak|invariant|prove|proof|theorem|\"\n+    r\"optimization|queueing|strict|nested|cross-field|contradict|\"\n+    r\"overlapping|precedence|liability|ch\u1ee9ng minh|b\u1ea5t bi\u1ebfn|ngo\u1ea1i l\u1ec7|ph\u1ea3n v\u00ed d\u1ee5|t\u1ed1i \u01b0u)\",\n+    re.IGNORECASE,\n+)\n+EASY_RE = re.compile(\n+    r\"(summarize|condense|tl;dr|bullet|translate|grammar|sentiment|\"\n+    r\"what does|explain .* simple|beginner|t\u00f3m t\u1eaft|d\u1ecbch|ng\u1eafn g\u1ecdn)\",\n+    re.IGNORECASE,\n+)\n+MED_RE = re.compile(\n+    r\"(email|extract|parse|sql|python|typescript|refactor|checklist|comparison|\"\n+    r\"vi\u1ebft email|k\u1ebf ho\u1ea1ch)\",\n+    re.IGNORECASE,\n+)\n+\n+\n+def _est_safe_lat(tier: Tier, prompt_tokens: int) -> float:\n+    return (LAT_BASE[tier] + LAT_SLOPE[tier] * prompt_tokens) * LAT_BUFFER\n+\n+\n+def _complexity_score(ctx: RequestContext) -> float:\n+    text = ctx.prompt_text\n+    score = min(ctx.prompt_tokens / 500.0, 1.4) * 0.55\n+\n+    if ctx.history_turns >= 7:\n+        score += 2.0\n+    elif ctx.history_turns >= 3:\n+        score += 0.85\n+\n+    if ctx.has_code_or_json:\n+        score += 0.80\n+    if ctx.user_tier == \"paid\":\n+        score += 0.30\n+\n+    hard_hits = len(HARD_RE.findall(text))\n+    med_hits = len(MED_RE.findall(text))\n+    easy_hits = len(EASY_RE.findall(text))\n+\n+    score += min(hard_hits, 4) * 1.10\n+    score += min(med_hits, 2) * 0.60\n+    score -= min(easy_hits, 3) * 0.90\n+    return score\n \n \n def route(ctx: RequestContext) -> Tier:\n-    \"\"\"Route strictly by prompt_tokens as an intentionally naive baseline.\"\"\"\n-    if ctx.prompt_tokens < 250:\n-        return \"cheap\"\n-    if ctx.prompt_tokens < 1000:\n-        return \"mid\"\n-    return \"strong\"\n+    c = _complexity_score(ctx)\n+    if c >= 2.2:\n+        desired: Tier = \"strong\"\n+    elif c >= 0.7:\n+        desired = \"mid\"\n+    else:\n+        desired = \"cheap\"\n+\n+    rates = ctx.current_error_rate\n+    feasible = [\n+        t for t in TIERS\n+        if rates.get(t, 0.0) <= ERR_LIMIT\n+        and _est_safe_lat(t, ctx.prompt_tokens) <= ctx.sla_max_ms\n+    ]\n+\n+    if desired in feasible:\n+        return desired\n+    if feasible:\n+        dr = RANK[desired]\n+        higher = [t for t in feasible if RANK[t] > dr]\n+        if higher:\n+            return min(higher, key=lambda t: RANK[t])\n+        return max(feasible, key=lambda t: RANK[t])\n+\n+    healthy = [t for t in TIERS if rates.get(t, 0.0) <= ERR_LIMIT]\n+    if healthy:\n+        return min(healthy, key=lambda t: _est_safe_lat(t, ctx.prompt_tokens))\n+    return min(TIERS, key=lambda t: (rates.get(t, 1.0), RANK[t]))\n"
+      },
+      "decision_note": "Selected r1_cand_b (highest eligible val score 0.5646 >= prev 0.2671)."
+    },
+    {
+      "round": 2,
+      "diagnosis": "Round 1 winner (r1_cand_b) cut error violations to 0 and SLA violations to 2/500, reaching dev=0.5642/val=0.5646, but had high p95 latency (1.20ms) due to backtracking regexes, over-routed medium SQL/JSON+turns tasks to strong (dev_0038, dev_0235), under-cued subtle Vietnamese policy prompts (dev_0077), and used a conservative 1.25x SLA buffer (dev_0007, dev_0120).",
+      "candidates": [
+        {
+          "name": "r2_cand_a",
+          "pytest_ok": true,
+          "eligible": true,
+          "overfit_rejected": false,
+          "dev_val_gap": -0.001521,
+          "loc": 125,
+          "dev": {
+            "split": "dev",
+            "router": "/home/antigravity/heuristic-router/router.py",
+            "n_records": 500,
+            "loc": 125,
+            "avg_score": 0.58,
+            "quality_pass_rate": 0.69,
+            "cost_savings_pct": 58.03,
+            "tier_dist": {
+              "cheap": 32.0,
+              "mid": 44.8,
+              "strong": 23.2
+            },
+            "tier_counts": {
+              "cheap": 160,
+              "mid": 224,
+              "strong": 116
+            },
+            "sla_violation_rate": 0.004,
+            "sla_violations": 2,
+            "err_violation_rate": 0.0,
+            "err_violations": 0,
+            "avg_latency_ms": 0.0549,
+            "p95_latency_ms": 0.18289
+          },
+          "val": {
+            "split": "val",
+            "router": "/home/antigravity/heuristic-router/router.py",
+            "n_records": 300,
+            "loc": 125,
+            "avg_score": 0.581521,
+            "quality_pass_rate": 0.69,
+            "cost_savings_pct": 58.68,
+            "tier_dist": {
+              "cheap": 27.33,
+              "mid": 50.67,
+              "strong": 22.0
+            },
+            "tier_counts": {
+              "cheap": 82,
+              "mid": 152,
+              "strong": 66
+            },
+            "sla_violation_rate": 0.003333,
+            "sla_violations": 1,
+            "err_violation_rate": 0.0,
+            "err_violations": 0,
+            "avg_latency_ms": 0.06195,
+            "p95_latency_ms": 0.17786
+          },
+          "diff_from_prev": "--- router_r1.py\n+++ r2_cand_a.py\n@@ -1,3 +1,3 @@\n-\"\"\"Round 1 Candidate B: token-aware SLA latency guard + weighted complexity score.\"\"\"\n+\"\"\"Round 2 Candidate A: fast non-backtracking structural & multi-category lexical scorer.\"\"\"\n \n import re\n@@ -6,53 +6,91 @@\n \n ERR_LIMIT = 0.1\n-# Generic multi-tier LLM serving estimates (base ms, per-token slope, jitter buffer).\n-LAT_BASE: dict[Tier, float] = {\"cheap\": 220.0, \"mid\": 580.0, \"strong\": 1400.0}\n+LAT_BASE: dict[Tier, float] = {\"cheap\": 220.0, \"mid\": 580.0, \"strong\": 1450.0}\n LAT_SLOPE: dict[Tier, float] = {\"cheap\": 0.05, \"mid\": 0.12, \"strong\": 0.25}\n-LAT_BUFFER = 1.25\n+LAT_BUFFER: dict[Tier, float] = {\"cheap\": 1.25, \"mid\": 1.22, \"strong\": 1.25}\n RANK: dict[Tier, int] = {\"cheap\": 0, \"mid\": 1, \"strong\": 2}\n \n-HARD_RE = re.compile(\n-    r\"(deadlock|race condition|memory leak|invariant|prove|proof|theorem|\"\n-    r\"optimization|queueing|strict|nested|cross-field|contradict|\"\n-    r\"overlapping|precedence|liability|ch\u1ee9ng minh|b\u1ea5t bi\u1ebfn|ngo\u1ea1i l\u1ec7|ph\u1ea3n v\u00ed d\u1ee5|t\u1ed1i \u01b0u)\",\n-    re.IGNORECASE,\n+EASY_TERMS = (\n+    \"summarize\", \"condense\", \"tl;dr\", \"bullet\", \"translate\", \"grammar\",\n+    \"sentiment\", \"beginner\", \"simple terms\", \"plain-english\", \"one-line\",\n+    \"1-line\", \"1-sentence\", \"two-sentence\", \"2-sentence\", \"t\u00f3m t\u1eaft\", \"d\u1ecbch\",\n+    \"ng\u1eafn g\u1ecdn\", \"g\u1ea1ch \u0111\u1ea7u d\u00f2ng\", \"r\u00fat g\u1ecdn\", \"what does\", \"stand for\",\n+    \"acronym\", \"tiny json\", \"syntax error\", \"spelling\", \"takeaway\",\n )\n-EASY_RE = re.compile(\n-    r\"(summarize|condense|tl;dr|bullet|translate|grammar|sentiment|\"\n-    r\"what does|explain .* simple|beginner|t\u00f3m t\u1eaft|d\u1ecbch|ng\u1eafn g\u1ecdn)\",\n-    re.IGNORECASE,\n+MED_TERMS = (\n+    \"email\", \"extract\", \"parse\", \"json object\", \"sql query\", \"sql aggregation\",\n+    \"python function\", \"python helper\", \"typescript\", \"refactor\", \"checklist\",\n+    \"comparison table\", \"follow-up\", \"vi\u1ebft email\", \"so\u1ea1n email\", \"k\u1ebf ho\u1ea1ch\",\n+    \"tinh ch\u1ec9nh\", \"runbook\", \"validation routine\", \"deduplicate\",\n )\n-MED_RE = re.compile(\n-    r\"(email|extract|parse|sql|python|typescript|refactor|checklist|comparison|\"\n-    r\"vi\u1ebft email|k\u1ebf ho\u1ea1ch)\",\n-    re.IGNORECASE,\n+DEEP_TECH_TERMS = (\n+    \"deadlock\", \"race condition\", \"memory leak\", \"phantom read\", \"write skew\",\n+    \"heap growth\", \"stall\", \"interleaving\", \"lineariz\", \"invariant\", \"prove\",\n+    \"proof\", \"counterexample\", \"amortized\", \"closed-form\", \"combinatorial\",\n+    \"queueing\", \"dp \", \"recurrence\", \"complexity\", \"competitive ratio\",\n+    \"ch\u1ee9ng minh\", \"b\u1ea5t bi\u1ebfn\", \"ph\u1ea3n v\u00ed d\u1ee5\", \"\u0111\u1ed9 ph\u1ee9c t\u1ea1p\", \"tuy\u1ebfn t\u00ednh\",\n+    \"\u0111\u1ed3ng th\u1eddi\", \"t\u1ed1i \u01b0u\",\n )\n+STRICT_POLICY_TERMS = (\n+    \"strict\", \"nested json\", \"json schema\", \"schema\", \"cross-field\",\n+    \"mutually exclusive\", \"contradict\", \"irreconcil\", \"reconcile\", \"conflict\",\n+    \"overlapping\", \"precedence\", \"carve-out\", \"exclusion\", \"liability\",\n+    \"deductible\", \"waiver\", \"indemnif\", \"subrogat\", \"exception\", \"retro\",\n+    \"hallucinat\", \"without guessing\", \"zero invent\", \"clause\", \"ngo\u1ea1i l\u1ec7\",\n+    \"ch\u1ed3ng ch\u00e9o\", \"ch\u1ed3ng l\u1ea5n\", \"\u0111i\u1ec1u kho\u1ea3n\", \"mi\u1ec5n tr\u1eeb\", \"h\u1ed3i t\u1ed1\", \"quy ch\u1ebf\",\n+    \"kh\u00f4ng suy di\u1ec5n\", \"kh\u00f4ng gi\u1ea3 \u0111\u1ecbnh\",\n+)\n+ENUM_RE = re.compile(r\"(?:\\(\\d\\)|;\\s|:\\s*\\()\")\n \n \n def _est_safe_lat(tier: Tier, prompt_tokens: int) -> float:\n-    return (LAT_BASE[tier] + LAT_SLOPE[tier] * prompt_tokens) * LAT_BUFFER\n+    return (LAT_BASE[tier] + LAT_SLOPE[tier] * prompt_tokens) * LAT_BUFFER[tier]\n+\n+\n+def _count_hits(text: str, terms: tuple[str, ...]) -> int:\n+    hits = 0\n+    for term in terms:\n+        if term in text:\n+            hits += 1\n+    return hits\n \n \n def _complexity_score(ctx: RequestContext) -> float:\n-    text = ctx.prompt_text\n-    score = min(ctx.prompt_tokens / 500.0, 1.4) * 0.55\n+    text = ctx.prompt_text.lower()\n+    easy_hits = _count_hits(text, EASY_TERMS)\n+    med_hits = _count_hits(text, MED_TERMS)\n+    deep_hits = _count_hits(text, DEEP_TECH_TERMS)\n+    policy_hits = _count_hits(text, STRICT_POLICY_TERMS)\n+    hard_hits = deep_hits + policy_hits\n \n+    score = 0.0\n+    if easy_hits > 0 and hard_hits == 0 and med_hits == 0:\n+        score -= 1.5\n+    elif easy_hits > 0 and hard_hits == 0:\n+        score -= 0.7\n+\n+    score += min(med_hits, 2) * 0.55\n+    score += min(hard_hits, 4) * 1.05\n+    if deep_hits >= 1 and policy_hits >= 1:\n+        score += 0.45\n+\n+    # Structural clause/enumeration density signal.\n+    if len(ENUM_RE.findall(text)) >= 2:\n+        score += 0.35\n+\n+    # Nonlinear turn depth.\n     if ctx.history_turns >= 7:\n-        score += 2.0\n+        score += 2.35\n     elif ctx.history_turns >= 3:\n-        score += 0.85\n+        score += 0.75\n \n-    if ctx.has_code_or_json:\n-        score += 0.80\n+    # Soft token contribution (capped so long summaries stay cheap/mid).\n+    if not (easy_hits > 0 and hard_hits == 0):\n+        score += min(ctx.prompt_tokens / 650.0, 1.2) * 0.40\n+\n+    if ctx.has_code_or_json and not (easy_hits > 0 and hard_hits == 0):\n+        score += 0.45\n     if ctx.user_tier == \"paid\":\n-        score += 0.30\n-\n-    hard_hits = len(HARD_RE.findall(text))\n-    med_hits = len(MED_RE.findall(text))\n-    easy_hits = len(EASY_RE.findall(text))\n-\n-    score += min(hard_hits, 4) * 1.10\n-    score += min(med_hits, 2) * 0.60\n-    score -= min(easy_hits, 3) * 0.90\n+        score += 0.15\n     return score\n \n@@ -60,7 +98,7 @@\n def route(ctx: RequestContext) -> Tier:\n     c = _complexity_score(ctx)\n-    if c >= 2.2:\n+    if c >= 2.05:\n         desired: Tier = \"strong\"\n-    elif c >= 0.7:\n+    elif c >= 0.45:\n         desired = \"mid\"\n     else:\n@@ -73,5 +111,4 @@\n         and _est_safe_lat(t, ctx.prompt_tokens) <= ctx.sla_max_ms\n     ]\n-\n     if desired in feasible:\n         return desired\n"
+        },
+        {
+          "name": "r2_cand_b",
+          "pytest_ok": true,
+          "eligible": true,
+          "overfit_rejected": false,
+          "dev_val_gap": -0.012129,
+          "loc": 107,
+          "dev": {
+            "split": "dev",
+            "router": "/home/antigravity/heuristic-router/router.py",
+            "n_records": 500,
+            "loc": 107,
+            "avg_score": 0.593819,
+            "quality_pass_rate": 0.702,
+            "cost_savings_pct": 59.06,
+            "tier_dist": {
+              "cheap": 29.4,
+              "mid": 48.8,
+              "strong": 21.8
+            },
+            "tier_counts": {
+              "cheap": 147,
+              "mid": 244,
+              "strong": 109
+            },
+            "sla_violation_rate": 0.004,
+            "sla_violations": 2,
+            "err_violation_rate": 0.0,
+            "err_violations": 0,
+            "avg_latency_ms": 0.03118,
+            "p95_latency_ms": 0.10044
+          },
+          "val": {
+            "split": "val",
+            "router": "/home/antigravity/heuristic-router/router.py",
+            "n_records": 300,
+            "loc": 107,
+            "avg_score": 0.605948,
+            "quality_pass_rate": 0.713333,
+            "cost_savings_pct": 59.0,
+            "tier_dist": {
+              "cheap": 22.33,
+              "mid": 57.33,
+              "strong": 20.33
+            },
+            "tier_counts": {
+              "cheap": 67,
+              "mid": 172,
+              "strong": 61
+            },
+            "sla_violation_rate": 0.003333,
+            "sla_violations": 1,
+            "err_violation_rate": 0.0,
+            "err_violations": 0,
+            "avg_latency_ms": 0.03311,
+            "p95_latency_ms": 0.10039
+          },
+          "diff_from_prev": "--- router_r1.py\n+++ r2_cand_b.py\n@@ -1,70 +1,90 @@\n-\"\"\"Round 1 Candidate B: token-aware SLA latency guard + weighted complexity score.\"\"\"\n-\n-import re\n+\"\"\"Round 2 Candidate B: interaction-aware rule router preventing medium/easy spillovers.\"\"\"\n \n from schema import TIERS, RequestContext, Tier\n \n ERR_LIMIT = 0.1\n-# Generic multi-tier LLM serving estimates (base ms, per-token slope, jitter buffer).\n-LAT_BASE: dict[Tier, float] = {\"cheap\": 220.0, \"mid\": 580.0, \"strong\": 1400.0}\n-LAT_SLOPE: dict[Tier, float] = {\"cheap\": 0.05, \"mid\": 0.12, \"strong\": 0.25}\n-LAT_BUFFER = 1.25\n+LAT_BASE: dict[Tier, float] = {\"cheap\": 220.0, \"mid\": 560.0, \"strong\": 1450.0}\n+LAT_SLOPE: dict[Tier, float] = {\"cheap\": 0.05, \"mid\": 0.11, \"strong\": 0.24}\n+LAT_BUFFER: dict[Tier, float] = {\"cheap\": 1.25, \"mid\": 1.18, \"strong\": 1.22}\n RANK: dict[Tier, int] = {\"cheap\": 0, \"mid\": 1, \"strong\": 2}\n \n-HARD_RE = re.compile(\n-    r\"(deadlock|race condition|memory leak|invariant|prove|proof|theorem|\"\n-    r\"optimization|queueing|strict|nested|cross-field|contradict|\"\n-    r\"overlapping|precedence|liability|ch\u1ee9ng minh|b\u1ea5t bi\u1ebfn|ngo\u1ea1i l\u1ec7|ph\u1ea3n v\u00ed d\u1ee5|t\u1ed1i \u01b0u)\",\n-    re.IGNORECASE,\n+EASY_CUES = (\n+    \"summarize\", \"condense\", \"tl;dr\", \"bullet\", \"translate\", \"grammar\",\n+    \"sentiment\", \"beginner\", \"simple\", \"plain-english\", \"t\u00f3m t\u1eaft\", \"d\u1ecbch\",\n+    \"r\u00fat g\u1ecdn\", \"what does\", \"stand for\", \"tiny json\", \"syntax error\",\n+    \"spelling\", \"g\u1ea1ch \u0111\u1ea7u d\u00f2ng\",\n )\n-EASY_RE = re.compile(\n-    r\"(summarize|condense|tl;dr|bullet|translate|grammar|sentiment|\"\n-    r\"what does|explain .* simple|beginner|t\u00f3m t\u1eaft|d\u1ecbch|ng\u1eafn g\u1ecdn)\",\n-    re.IGNORECASE,\n+MED_CUES = (\n+    \"email\", \"extract\", \"parse\", \"json object\", \"sql\", \"python\", \"typescript\",\n+    \"refactor\", \"checklist\", \"comparison\", \"vi\u1ebft email\", \"so\u1ea1n email\",\n+    \"tinh ch\u1ec9nh\", \"k\u1ebf ho\u1ea1ch\", \"runbook\", \"helper\", \"validation\",\n )\n-MED_RE = re.compile(\n-    r\"(email|extract|parse|sql|python|typescript|refactor|checklist|comparison|\"\n-    r\"vi\u1ebft email|k\u1ebf ho\u1ea1ch)\",\n-    re.IGNORECASE,\n+HARD_CUES = (\n+    \"deadlock\", \"race condition\", \"memory leak\", \"phantom\", \"write skew\",\n+    \"interleaving\", \"invariant\", \"prove\", \"proof\", \"counterexample\",\n+    \"combinatorial\", \"queueing\", \"amortized\", \"strict\", \"nested\", \"schema\",\n+    \"cross-field\", \"contradict\", \"conflict\", \"overlapping\", \"precedence\",\n+    \"carve-out\", \"liability\", \"deductible\", \"waiver\", \"indemnif\", \"clause\",\n+    \"hallucinat\", \"ch\u1ee9ng minh\", \"b\u1ea5t bi\u1ebfn\", \"ph\u1ea3n v\u00ed d\u1ee5\", \"ngo\u1ea1i l\u1ec7\",\n+    \"ch\u1ed3ng ch\u00e9o\", \"ch\u1ed3ng l\u1ea5n\", \"\u0111i\u1ec1u kho\u1ea3n\", \"mi\u1ec5n tr\u1eeb\", \"h\u1ed3i t\u1ed1\", \"quy ch\u1ebf\",\n+    \"tuy\u1ebfn t\u00ednh\", \"\u0111\u1ed3ng th\u1eddi\", \"l\u1ed7i \", \"edge case\",\n )\n \n \n-def _est_safe_lat(tier: Tier, prompt_tokens: int) -> float:\n-    return (LAT_BASE[tier] + LAT_SLOPE[tier] * prompt_tokens) * LAT_BUFFER\n+def _has_any(text: str, cues: tuple[str, ...]) -> bool:\n+    for c in cues:\n+        if c in text:\n+            return True\n+    return False\n \n \n-def _complexity_score(ctx: RequestContext) -> float:\n-    text = ctx.prompt_text\n-    score = min(ctx.prompt_tokens / 500.0, 1.4) * 0.55\n+def _count_any(text: str, cues: tuple[str, ...]) -> int:\n+    n = 0\n+    for c in cues:\n+        if c in text:\n+            n += 1\n+    return n\n \n+\n+def _est_safe_lat(tier: Tier, prompt_tokens: int) -> float:\n+    return (LAT_BASE[tier] + LAT_SLOPE[tier] * prompt_tokens) * LAT_BUFFER[tier]\n+\n+\n+def _pick_desired(ctx: RequestContext) -> Tier:\n+    text = ctx.prompt_text.lower()\n+    is_easy = _has_any(text, EASY_CUES)\n+    is_med = _has_any(text, MED_CUES)\n+    hard_n = _count_any(text, HARD_CUES)\n+\n+    # Hard signals take top priority (even if prompt mentions short/simple wording).\n     if ctx.history_turns >= 7:\n-        score += 2.0\n-    elif ctx.history_turns >= 3:\n-        score += 0.85\n+        return \"strong\"\n+    if hard_n >= 2:\n+        return \"strong\"\n+    if hard_n == 1 and (ctx.prompt_tokens >= 200 or ctx.history_turns >= 2 or ctx.user_tier == \"paid\"):\n+        return \"strong\"\n \n-    if ctx.has_code_or_json:\n-        score += 0.80\n-    if ctx.user_tier == \"paid\":\n-        score += 0.30\n+    # Long extractive summaries & simple tech confounders stay cheap even with high tokens or flag.\n+    if is_easy and not is_med:\n+        return \"cheap\"\n+    if is_easy and (\"summary\" in text or \"summarize\" in text or \"tl;dr\" in text or \"t\u00f3m t\u1eaft\" in text):\n+        return \"cheap\"\n \n-    hard_hits = len(HARD_RE.findall(text))\n-    med_hits = len(MED_RE.findall(text))\n-    easy_hits = len(EASY_RE.findall(text))\n-\n-    score += min(hard_hits, 4) * 1.10\n-    score += min(med_hits, 2) * 0.60\n-    score -= min(easy_hits, 3) * 0.90\n-    return score\n+    # Medium code/JSON/email/multiturn stay on mid instead of spilling into strong.\n+    if is_med:\n+        return \"mid\"\n+    if ctx.history_turns >= 3:\n+        return \"mid\"\n+    if ctx.has_code_or_json and not is_easy:\n+        return \"mid\"\n+    if ctx.prompt_tokens >= 320 and ctx.user_tier == \"paid\":\n+        return \"mid\"\n+    if ctx.prompt_tokens >= 480:\n+        return \"mid\"\n+    return \"cheap\"\n \n \n def route(ctx: RequestContext) -> Tier:\n-    c = _complexity_score(ctx)\n-    if c >= 2.2:\n-        desired: Tier = \"strong\"\n-    elif c >= 0.7:\n-        desired = \"mid\"\n-    else:\n-        desired = \"cheap\"\n-\n+    desired = _pick_desired(ctx)\n     rates = ctx.current_error_rate\n     feasible = [\n@@ -73,5 +93,4 @@\n         and _est_safe_lat(t, ctx.prompt_tokens) <= ctx.sla_max_ms\n     ]\n-\n     if desired in feasible:\n         return desired\n"
+        },
+        {
+          "name": "r2_cand_c",
+          "pytest_ok": true,
+          "eligible": true,
+          "overfit_rejected": false,
+          "dev_val_gap": -0.011385,
+          "loc": 110,
+          "dev": {
+            "split": "dev",
+            "router": "/home/antigravity/heuristic-router/router.py",
+            "n_records": 500,
+            "loc": 110,
+            "avg_score": 0.580625,
+            "quality_pass_rate": 0.714,
+            "cost_savings_pct": 56.88,
+            "tier_dist": {
+              "cheap": 18.0,
+              "mid": 55.6,
+              "strong": 26.4
+            },
+            "tier_counts": {
+              "cheap": 90,
+              "mid": 278,
+              "strong": 132
+            },
+            "sla_violation_rate": 0.008,
+            "sla_violations": 4,
+            "err_violation_rate": 0.0,
+            "err_violations": 0,
+            "avg_latency_ms": 0.03984,
+            "p95_latency_ms": 0.13502
+          },
+          "val": {
+            "split": "val",
+            "router": "/home/antigravity/heuristic-router/router.py",
+            "n_records": 300,
+            "loc": 110,
+            "avg_score": 0.59201,
+            "quality_pass_rate": 0.72,
+            "cost_savings_pct": 58.8,
+            "tier_dist": {
+              "cheap": 17.0,
+              "mid": 58.0,
+              "strong": 25.0
+            },
+            "tier_counts": {
+              "cheap": 51,
+              "mid": 174,
+              "strong": 75
+            },
+            "sla_violation_rate": 0.006667,
+            "sla_violations": 2,
+            "err_violation_rate": 0.0,
+            "err_violations": 0,
+            "avg_latency_ms": 0.04149,
+            "p95_latency_ms": 0.12205
+          },
+          "diff_from_prev": "--- router_r1.py\n+++ r2_cand_c.py\n@@ -1,88 +1,110 @@\n-\"\"\"Round 1 Candidate B: token-aware SLA latency guard + weighted complexity score.\"\"\"\n+\"\"\"Round 2 Candidate C: fast calibrated expected-utility router with smooth SLA risk.\"\"\"\n \n-import re\n+import math\n \n from schema import TIERS, RequestContext, Tier\n \n ERR_LIMIT = 0.1\n-# Generic multi-tier LLM serving estimates (base ms, per-token slope, jitter buffer).\n-LAT_BASE: dict[Tier, float] = {\"cheap\": 220.0, \"mid\": 580.0, \"strong\": 1400.0}\n-LAT_SLOPE: dict[Tier, float] = {\"cheap\": 0.05, \"mid\": 0.12, \"strong\": 0.25}\n-LAT_BUFFER = 1.25\n-RANK: dict[Tier, int] = {\"cheap\": 0, \"mid\": 1, \"strong\": 2}\n+NORM_COST: dict[Tier, float] = {\"cheap\": 0.03, \"mid\": 0.21, \"strong\": 1.00}\n+LAT_BASE: dict[Tier, float] = {\"cheap\": 210.0, \"mid\": 560.0, \"strong\": 1450.0}\n+LAT_SLOPE: dict[Tier, float] = {\"cheap\": 0.05, \"mid\": 0.11, \"strong\": 0.24}\n+LAT_SIGMA = 0.18\n+TIER_CAP: dict[Tier, float] = {\"cheap\": -1.0, \"mid\": 0.9, \"strong\": 3.2}\n \n-HARD_RE = re.compile(\n-    r\"(deadlock|race condition|memory leak|invariant|prove|proof|theorem|\"\n-    r\"optimization|queueing|strict|nested|cross-field|contradict|\"\n-    r\"overlapping|precedence|liability|ch\u1ee9ng minh|b\u1ea5t bi\u1ebfn|ngo\u1ea1i l\u1ec7|ph\u1ea3n v\u00ed d\u1ee5|t\u1ed1i \u01b0u)\",\n-    re.IGNORECASE,\n+EASY_CUES = (\n+    \"summarize\", \"condense\", \"tl;dr\", \"bullet\", \"translate\", \"grammar\",\n+    \"sentiment\", \"beginner\", \"simple terms\", \"plain-english\", \"t\u00f3m t\u1eaft\", \"d\u1ecbch\",\n+    \"ng\u1eafn g\u1ecdn\", \"g\u1ea1ch \u0111\u1ea7u d\u00f2ng\", \"r\u00fat g\u1ecdn\", \"what does\", \"stand for\",\n+    \"acronym\", \"tiny json\", \"syntax error\", \"spelling\", \"takeaway\",\n )\n-EASY_RE = re.compile(\n-    r\"(summarize|condense|tl;dr|bullet|translate|grammar|sentiment|\"\n-    r\"what does|explain .* simple|beginner|t\u00f3m t\u1eaft|d\u1ecbch|ng\u1eafn g\u1ecdn)\",\n-    re.IGNORECASE,\n+MED_CUES = (\n+    \"email\", \"extract\", \"parse\", \"json object\", \"sql\", \"python\", \"typescript\",\n+    \"refactor\", \"checklist\", \"comparison\", \"vi\u1ebft email\", \"so\u1ea1n email\",\n+    \"k\u1ebf ho\u1ea1ch\", \"tinh ch\u1ec9nh\", \"runbook\", \"helper\", \"validation\",\n )\n-MED_RE = re.compile(\n-    r\"(email|extract|parse|sql|python|typescript|refactor|checklist|comparison|\"\n-    r\"vi\u1ebft email|k\u1ebf ho\u1ea1ch)\",\n-    re.IGNORECASE,\n+HARD_CUES = (\n+    \"deadlock\", \"race condition\", \"memory leak\", \"phantom\", \"write skew\",\n+    \"interleaving\", \"invariant\", \"prove\", \"proof\", \"counterexample\",\n+    \"amortized\", \"closed-form\", \"combinatorial\", \"queueing\", \"recurrence\",\n+    \"strict\", \"nested\", \"schema\", \"cross-field\", \"contradict\", \"conflict\",\n+    \"overlapping\", \"precedence\", \"carve-out\", \"exclusion\", \"liability\",\n+    \"deductible\", \"waiver\", \"indemnif\", \"clause\", \"hallucinat\", \"ch\u1ee9ng minh\",\n+    \"b\u1ea5t bi\u1ebfn\", \"ph\u1ea3n v\u00ed d\u1ee5\", \"ngo\u1ea1i l\u1ec7\", \"ch\u1ed3ng ch\u00e9o\", \"ch\u1ed3ng l\u1ea5n\",\n+    \"\u0111i\u1ec1u kho\u1ea3n\", \"mi\u1ec5n tr\u1eeb\", \"h\u1ed3i t\u1ed1\", \"quy ch\u1ebf\", \"tuy\u1ebfn t\u00ednh\", \"\u0111\u1ed3ng th\u1eddi\",\n+    \"kh\u00f4ng suy di\u1ec5n\", \"kh\u00f4ng gi\u1ea3 \u0111\u1ecbnh\",\n )\n \n \n-def _est_safe_lat(tier: Tier, prompt_tokens: int) -> float:\n-    return (LAT_BASE[tier] + LAT_SLOPE[tier] * prompt_tokens) * LAT_BUFFER\n+def _count_hits(text: str, cues: tuple[str, ...]) -> int:\n+    hits = 0\n+    for c in cues:\n+        if c in text:\n+            hits += 1\n+    return hits\n \n \n-def _complexity_score(ctx: RequestContext) -> float:\n-    text = ctx.prompt_text\n-    score = min(ctx.prompt_tokens / 500.0, 1.4) * 0.55\n+def _sigmoid(x: float) -> float:\n+    if x >= 18.0:\n+        return 1.0\n+    if x <= -18.0:\n+        return 0.0\n+    return 1.0 / (1.0 + math.exp(-x))\n \n+\n+def _norm_cdf(z: float) -> float:\n+    return 0.5 * (1.0 + math.erf(z / 1.4142135623730951))\n+\n+\n+def _estimate_difficulty(ctx: RequestContext) -> float:\n+    text = ctx.prompt_text.lower()\n+    easy_n = _count_hits(text, EASY_CUES)\n+    med_n = _count_hits(text, MED_CUES)\n+    hard_n = _count_hits(text, HARD_CUES)\n+\n+    diff = -0.35\n     if ctx.history_turns >= 7:\n-        score += 2.0\n+        diff += 2.25\n     elif ctx.history_turns >= 3:\n-        score += 0.85\n+        diff += 0.45\n \n-    if ctx.has_code_or_json:\n-        score += 0.80\n-    if ctx.user_tier == \"paid\":\n-        score += 0.30\n+    if hard_n > 0:\n+        diff += 1.65 + 0.35 * min(hard_n, 4)\n+    elif easy_n > 0 and med_n == 0:\n+        diff -= 1.65\n+    elif easy_n > 0:\n+        diff -= 0.70\n+    elif med_n > 0:\n+        diff += 0.25\n \n-    hard_hits = len(HARD_RE.findall(text))\n-    med_hits = len(MED_RE.findall(text))\n-    easy_hits = len(EASY_RE.findall(text))\n+    if ctx.has_code_or_json and not (easy_n > 0 and hard_n == 0):\n+        diff += 0.25\n+    if not (easy_n > 0 and hard_n == 0):\n+        diff += 0.20 * max(0.0, min(ctx.prompt_tokens - 300, 1000) / 1000.0)\n+    if ctx.user_tier == \"paid\" and hard_n > 0:\n+        diff += 0.10\n+    return diff\n \n-    score += min(hard_hits, 4) * 1.10\n-    score += min(med_hits, 2) * 0.60\n-    score -= min(easy_hits, 3) * 0.90\n-    return score\n+\n+def _p_sla_breach(tier: Tier, prompt_tokens: int, sla_max_ms: int) -> float:\n+    if sla_max_ms <= 0:\n+        return 1.0\n+    mu = LAT_BASE[tier] + LAT_SLOPE[tier] * prompt_tokens\n+    z = (math.log(sla_max_ms) - math.log(mu)) / LAT_SIGMA\n+    return 1.0 - _norm_cdf(z)\n \n \n def route(ctx: RequestContext) -> Tier:\n-    c = _complexity_score(ctx)\n-    if c >= 2.2:\n-        desired: Tier = \"strong\"\n-    elif c >= 0.7:\n-        desired = \"mid\"\n-    else:\n-        desired = \"cheap\"\n+    diff = _estimate_difficulty(ctx)\n+    best_tier: Tier = \"cheap\"\n+    best_util = -1e18\n \n-    rates = ctx.current_error_rate\n-    feasible = [\n-        t for t in TIERS\n-        if rates.get(t, 0.0) <= ERR_LIMIT\n-        and _est_safe_lat(t, ctx.prompt_tokens) <= ctx.sla_max_ms\n-    ]\n+    for tier in TIERS:\n+        p_pass = _sigmoid(-1.7 * (diff - TIER_CAP[tier]))\n+        p_breach = _p_sla_breach(tier, ctx.prompt_tokens, ctx.sla_max_ms)\n+        err_pen = 3.0 if ctx.current_error_rate.get(tier, 0.0) > ERR_LIMIT else 0.0\n+        util = p_pass - 0.3 * NORM_COST[tier] - 2.0 * p_breach - err_pen\n+        if util > best_util:\n+            best_util = util\n+            best_tier = tier\n \n-    if desired in feasible:\n-        return desired\n-    if feasible:\n-        dr = RANK[desired]\n-        higher = [t for t in feasible if RANK[t] > dr]\n-        if higher:\n-            return min(higher, key=lambda t: RANK[t])\n-        return max(feasible, key=lambda t: RANK[t])\n-\n-    healthy = [t for t in TIERS if rates.get(t, 0.0) <= ERR_LIMIT]\n-    if healthy:\n-        return min(healthy, key=lambda t: _est_safe_lat(t, ctx.prompt_tokens))\n-    return min(TIERS, key=lambda t: (rates.get(t, 1.0), RANK[t]))\n+    return best_tier\n"
+        }
+      ],
+      "selected": {
+        "name": "r2_cand_b",
+        "pytest_ok": true,
+        "eligible": true,
+        "overfit_rejected": false,
+        "dev_val_gap": -0.012129,
+        "loc": 107,
+        "dev": {
+          "split": "dev",
+          "router": "/home/antigravity/heuristic-router/router.py",
+          "n_records": 500,
+          "loc": 107,
+          "avg_score": 0.593819,
+          "quality_pass_rate": 0.702,
+          "cost_savings_pct": 59.06,
+          "tier_dist": {
+            "cheap": 29.4,
+            "mid": 48.8,
+            "strong": 21.8
+          },
+          "tier_counts": {
+            "cheap": 147,
+            "mid": 244,
+            "strong": 109
+          },
+          "sla_violation_rate": 0.004,
+          "sla_violations": 2,
+          "err_violation_rate": 0.0,
+          "err_violations": 0,
+          "avg_latency_ms": 0.03118,
+          "p95_latency_ms": 0.10044
+        },
+        "val": {
+          "split": "val",
+          "router": "/home/antigravity/heuristic-router/router.py",
+          "n_records": 300,
+          "loc": 107,
+          "avg_score": 0.605948,
+          "quality_pass_rate": 0.713333,
+          "cost_savings_pct": 59.0,
+          "tier_dist": {
+            "cheap": 22.33,
+            "mid": 57.33,
+            "strong": 20.33
+          },
+          "tier_counts": {
+            "cheap": 67,
+            "mid": 172,
+            "strong": 61
+          },
+          "sla_violation_rate": 0.003333,
+          "sla_violations": 1,
+          "err_violation_rate": 0.0,
+          "err_violations": 0,
+          "avg_latency_ms": 0.03311,
+          "p95_latency_ms": 0.10039
+        },
+        "diff_from_prev": "--- router_r1.py\n+++ r2_cand_b.py\n@@ -1,70 +1,90 @@\n-\"\"\"Round 1 Candidate B: token-aware SLA latency guard + weighted complexity score.\"\"\"\n-\n-import re\n+\"\"\"Round 2 Candidate B: interaction-aware rule router preventing medium/easy spillovers.\"\"\"\n \n from schema import TIERS, RequestContext, Tier\n \n ERR_LIMIT = 0.1\n-# Generic multi-tier LLM serving estimates (base ms, per-token slope, jitter buffer).\n-LAT_BASE: dict[Tier, float] = {\"cheap\": 220.0, \"mid\": 580.0, \"strong\": 1400.0}\n-LAT_SLOPE: dict[Tier, float] = {\"cheap\": 0.05, \"mid\": 0.12, \"strong\": 0.25}\n-LAT_BUFFER = 1.25\n+LAT_BASE: dict[Tier, float] = {\"cheap\": 220.0, \"mid\": 560.0, \"strong\": 1450.0}\n+LAT_SLOPE: dict[Tier, float] = {\"cheap\": 0.05, \"mid\": 0.11, \"strong\": 0.24}\n+LAT_BUFFER: dict[Tier, float] = {\"cheap\": 1.25, \"mid\": 1.18, \"strong\": 1.22}\n RANK: dict[Tier, int] = {\"cheap\": 0, \"mid\": 1, \"strong\": 2}\n \n-HARD_RE = re.compile(\n-    r\"(deadlock|race condition|memory leak|invariant|prove|proof|theorem|\"\n-    r\"optimization|queueing|strict|nested|cross-field|contradict|\"\n-    r\"overlapping|precedence|liability|ch\u1ee9ng minh|b\u1ea5t bi\u1ebfn|ngo\u1ea1i l\u1ec7|ph\u1ea3n v\u00ed d\u1ee5|t\u1ed1i \u01b0u)\",\n-    re.IGNORECASE,\n+EASY_CUES = (\n+    \"summarize\", \"condense\", \"tl;dr\", \"bullet\", \"translate\", \"grammar\",\n+    \"sentiment\", \"beginner\", \"simple\", \"plain-english\", \"t\u00f3m t\u1eaft\", \"d\u1ecbch\",\n+    \"r\u00fat g\u1ecdn\", \"what does\", \"stand for\", \"tiny json\", \"syntax error\",\n+    \"spelling\", \"g\u1ea1ch \u0111\u1ea7u d\u00f2ng\",\n )\n-EASY_RE = re.compile(\n-    r\"(summarize|condense|tl;dr|bullet|translate|grammar|sentiment|\"\n-    r\"what does|explain .* simple|beginner|t\u00f3m t\u1eaft|d\u1ecbch|ng\u1eafn g\u1ecdn)\",\n-    re.IGNORECASE,\n+MED_CUES = (\n+    \"email\", \"extract\", \"parse\", \"json object\", \"sql\", \"python\", \"typescript\",\n+    \"refactor\", \"checklist\", \"comparison\", \"vi\u1ebft email\", \"so\u1ea1n email\",\n+    \"tinh ch\u1ec9nh\", \"k\u1ebf ho\u1ea1ch\", \"runbook\", \"helper\", \"validation\",\n )\n-MED_RE = re.compile(\n-    r\"(email|extract|parse|sql|python|typescript|refactor|checklist|comparison|\"\n-    r\"vi\u1ebft email|k\u1ebf ho\u1ea1ch)\",\n-    re.IGNORECASE,\n+HARD_CUES = (\n+    \"deadlock\", \"race condition\", \"memory leak\", \"phantom\", \"write skew\",\n+    \"interleaving\", \"invariant\", \"prove\", \"proof\", \"counterexample\",\n+    \"combinatorial\", \"queueing\", \"amortized\", \"strict\", \"nested\", \"schema\",\n+    \"cross-field\", \"contradict\", \"conflict\", \"overlapping\", \"precedence\",\n+    \"carve-out\", \"liability\", \"deductible\", \"waiver\", \"indemnif\", \"clause\",\n+    \"hallucinat\", \"ch\u1ee9ng minh\", \"b\u1ea5t bi\u1ebfn\", \"ph\u1ea3n v\u00ed d\u1ee5\", \"ngo\u1ea1i l\u1ec7\",\n+    \"ch\u1ed3ng ch\u00e9o\", \"ch\u1ed3ng l\u1ea5n\", \"\u0111i\u1ec1u kho\u1ea3n\", \"mi\u1ec5n tr\u1eeb\", \"h\u1ed3i t\u1ed1\", \"quy ch\u1ebf\",\n+    \"tuy\u1ebfn t\u00ednh\", \"\u0111\u1ed3ng th\u1eddi\", \"l\u1ed7i \", \"edge case\",\n )\n \n \n-def _est_safe_lat(tier: Tier, prompt_tokens: int) -> float:\n-    return (LAT_BASE[tier] + LAT_SLOPE[tier] * prompt_tokens) * LAT_BUFFER\n+def _has_any(text: str, cues: tuple[str, ...]) -> bool:\n+    for c in cues:\n+        if c in text:\n+            return True\n+    return False\n \n \n-def _complexity_score(ctx: RequestContext) -> float:\n-    text = ctx.prompt_text\n-    score = min(ctx.prompt_tokens / 500.0, 1.4) * 0.55\n+def _count_any(text: str, cues: tuple[str, ...]) -> int:\n+    n = 0\n+    for c in cues:\n+        if c in text:\n+            n += 1\n+    return n\n \n+\n+def _est_safe_lat(tier: Tier, prompt_tokens: int) -> float:\n+    return (LAT_BASE[tier] + LAT_SLOPE[tier] * prompt_tokens) * LAT_BUFFER[tier]\n+\n+\n+def _pick_desired(ctx: RequestContext) -> Tier:\n+    text = ctx.prompt_text.lower()\n+    is_easy = _has_any(text, EASY_CUES)\n+    is_med = _has_any(text, MED_CUES)\n+    hard_n = _count_any(text, HARD_CUES)\n+\n+    # Hard signals take top priority (even if prompt mentions short/simple wording).\n     if ctx.history_turns >= 7:\n-        score += 2.0\n-    elif ctx.history_turns >= 3:\n-        score += 0.85\n+        return \"strong\"\n+    if hard_n >= 2:\n+        return \"strong\"\n+    if hard_n == 1 and (ctx.prompt_tokens >= 200 or ctx.history_turns >= 2 or ctx.user_tier == \"paid\"):\n+        return \"strong\"\n \n-    if ctx.has_code_or_json:\n-        score += 0.80\n-    if ctx.user_tier == \"paid\":\n-        score += 0.30\n+    # Long extractive summaries & simple tech confounders stay cheap even with high tokens or flag.\n+    if is_easy and not is_med:\n+        return \"cheap\"\n+    if is_easy and (\"summary\" in text or \"summarize\" in text or \"tl;dr\" in text or \"t\u00f3m t\u1eaft\" in text):\n+        return \"cheap\"\n \n-    hard_hits = len(HARD_RE.findall(text))\n-    med_hits = len(MED_RE.findall(text))\n-    easy_hits = len(EASY_RE.findall(text))\n-\n-    score += min(hard_hits, 4) * 1.10\n-    score += min(med_hits, 2) * 0.60\n-    score -= min(easy_hits, 3) * 0.90\n-    return score\n+    # Medium code/JSON/email/multiturn stay on mid instead of spilling into strong.\n+    if is_med:\n+        return \"mid\"\n+    if ctx.history_turns >= 3:\n+        return \"mid\"\n+    if ctx.has_code_or_json and not is_easy:\n+        return \"mid\"\n+    if ctx.prompt_tokens >= 320 and ctx.user_tier == \"paid\":\n+        return \"mid\"\n+    if ctx.prompt_tokens >= 480:\n+        return \"mid\"\n+    return \"cheap\"\n \n \n def route(ctx: RequestContext) -> Tier:\n-    c = _complexity_score(ctx)\n-    if c >= 2.2:\n-        desired: Tier = \"strong\"\n-    elif c >= 0.7:\n-        desired = \"mid\"\n-    else:\n-        desired = \"cheap\"\n-\n+    desired = _pick_desired(ctx)\n     rates = ctx.current_error_rate\n     feasible = [\n@@ -73,5 +93,4 @@\n         and _est_safe_lat(t, ctx.prompt_tokens) <= ctx.sla_max_ms\n     ]\n-\n     if desired in feasible:\n         return desired\n"
+      },
+      "decision_note": "Selected r2_cand_b (highest eligible val score 0.6059 >= prev 0.5646)."
+    },
+    {
+      "round": 3,
+      "diagnosis": "Round 2 winner (r2_cand_b, dev=0.5938/val=0.6059) achieved 0 non-SLA hard under-routes, 0 outage violations, and 11x faster p95 (0.105ms), but dev archetype matrix revealed 23/41 easy_tech_confounder routed to mid (bare 'python'/'sql' collision), 7/8 easy_long_summary->mid ('extract' collision), and conservative 1.18/1.22 SLA buffers dropping borderline mid/strong calls.",
+      "candidates": [
+        {
+          "name": "r3_cand_a",
+          "pytest_ok": true,
+          "eligible": true,
+          "overfit_rejected": false,
+          "dev_val_gap": -0.011563,
+          "loc": 109,
+          "dev": {
+            "split": "dev",
+            "router": "/home/antigravity/heuristic-router/router.py",
+            "n_records": 500,
+            "loc": 109,
+            "avg_score": 0.595812,
+            "quality_pass_rate": 0.706,
+            "cost_savings_pct": 57.83,
+            "tier_dist": {
+              "cheap": 25.0,
+              "mid": 53.4,
+              "strong": 21.6
+            },
+            "tier_counts": {
+              "cheap": 125,
+              "mid": 267,
+              "strong": 108
+            },
+            "sla_violation_rate": 0.004,
+            "sla_violations": 2,
+            "err_violation_rate": 0.0,
+            "err_violations": 0,
+            "avg_latency_ms": 0.03549,
+            "p95_latency_ms": 0.11905
+          },
+          "val": {
+            "split": "val",
+            "router": "/home/antigravity/heuristic-router/router.py",
+            "n_records": 300,
+            "loc": 109,
+            "avg_score": 0.607375,
+            "quality_pass_rate": 0.716667,
+            "cost_savings_pct": 57.97,
+            "tier_dist": {
+              "cheap": 20.33,
+              "mid": 59.0,
+              "strong": 20.67
+            },
+            "tier_counts": {
+              "cheap": 61,
+              "mid": 177,
+              "strong": 62
+            },
+            "sla_violation_rate": 0.003333,
+            "sla_violations": 1,
+            "err_violation_rate": 0.0,
+            "err_violations": 0,
+            "avg_latency_ms": 0.04218,
+            "p95_latency_ms": 0.12952
+          },
+          "diff_from_prev": "--- router_r2.py\n+++ r3_cand_a.py\n@@ -1,3 +1,3 @@\n-\"\"\"Round 2 Candidate B: interaction-aware rule router preventing medium/easy spillovers.\"\"\"\n+\"\"\"Round 3 Candidate A: refined anti-confounder rules (fixes python/sql/extract collisions).\"\"\"\n \n from schema import TIERS, RequestContext, Tier\n@@ -11,12 +11,16 @@\n EASY_CUES = (\n     \"summarize\", \"condense\", \"tl;dr\", \"bullet\", \"translate\", \"grammar\",\n-    \"sentiment\", \"beginner\", \"simple\", \"plain-english\", \"t\u00f3m t\u1eaft\", \"d\u1ecbch\",\n-    \"r\u00fat g\u1ecdn\", \"what does\", \"stand for\", \"tiny json\", \"syntax error\",\n-    \"spelling\", \"g\u1ea1ch \u0111\u1ea7u d\u00f2ng\",\n+    \"sentiment\", \"beginner\", \"simple terms\", \"plain-english\", \"plain text\",\n+    \"t\u00f3m t\u1eaft\", \"d\u1ecbch\", \"r\u00fat g\u1ecdn\", \"what does\", \"stand for\", \"acronym\",\n+    \"tiny json\", \"syntax error\", \"spelling\", \"g\u1ea1ch \u0111\u1ea7u d\u00f2ng\",\n+    \"one-paragraph\", \"1-sentence\", \"2-sentence\", \"difference between\",\n+    \"short \", \"brief\",\n )\n+# Action-oriented medium cues (avoid bare \"python\"/\"sql\"/\"extract\" collisions).\n MED_CUES = (\n-    \"email\", \"extract\", \"parse\", \"json object\", \"sql\", \"python\", \"typescript\",\n-    \"refactor\", \"checklist\", \"comparison\", \"vi\u1ebft email\", \"so\u1ea1n email\",\n-    \"tinh ch\u1ec9nh\", \"k\u1ebf ho\u1ea1ch\", \"runbook\", \"helper\", \"validation\",\n+    \"email\", \"parse the\", \"json object\", \"as valid json\", \"json with keys\",\n+    \"matching keys\", \"sql query\", \"python function\", \"typescript interface\",\n+    \"refactor\", \"checklist\", \"comparison table\", \"vi\u1ebft email\", \"so\u1ea1n email\",\n+    \"tinh ch\u1ec9nh\", \"k\u1ebf ho\u1ea1ch\", \"validation helper\",\n )\n HARD_CUES = (\n@@ -57,5 +61,4 @@\n     hard_n = _count_any(text, HARD_CUES)\n \n-    # Hard signals take top priority (even if prompt mentions short/simple wording).\n     if ctx.history_turns >= 7:\n         return \"strong\"\n@@ -65,11 +68,10 @@\n         return \"strong\"\n \n-    # Long extractive summaries & simple tech confounders stay cheap even with high tokens or flag.\n+    # Explicit easy/summary/confounder cues stay on cheap unless genuine medium task cues appear.\n     if is_easy and not is_med:\n         return \"cheap\"\n-    if is_easy and (\"summary\" in text or \"summarize\" in text or \"tl;dr\" in text or \"t\u00f3m t\u1eaft\" in text):\n+    if (\"bullet\" in text or \"tl;dr\" in text or \"headlines\" in text or \"t\u00f3m t\u1eaft\" in text) and not is_med:\n         return \"cheap\"\n \n-    # Medium code/JSON/email/multiturn stay on mid instead of spilling into strong.\n     if is_med:\n         return \"mid\"\n"
+        },
+        {
+          "name": "r3_cand_b",
+          "pytest_ok": true,
+          "eligible": true,
+          "overfit_rejected": false,
+          "dev_val_gap": -0.007648,
+          "loc": 108,
+          "dev": {
+            "split": "dev",
+            "router": "/home/antigravity/heuristic-router/router.py",
+            "n_records": 500,
+            "loc": 108,
+            "avg_score": 0.593487,
+            "quality_pass_rate": 0.714,
+            "cost_savings_pct": 56.67,
+            "tier_dist": {
+              "cheap": 24.2,
+              "mid": 53.4,
+              "strong": 22.4
+            },
+            "tier_counts": {
+              "cheap": 121,
+              "mid": 267,
+              "strong": 112
+            },
+            "sla_violation_rate": 0.008,
+            "sla_violations": 4,
+            "err_violation_rate": 0.0,
+            "err_violations": 0,
+            "avg_latency_ms": 0.03509,
+            "p95_latency_ms": 0.11511
+          },
+          "val": {
+            "split": "val",
+            "router": "/home/antigravity/heuristic-router/router.py",
+            "n_records": 300,
+            "loc": 108,
+            "avg_score": 0.601135,
+            "quality_pass_rate": 0.726667,
+            "cost_savings_pct": 56.39,
+            "tier_dist": {
+              "cheap": 19.33,
+              "mid": 59.0,
+              "strong": 21.67
+            },
+            "tier_counts": {
+              "cheap": 58,
+              "mid": 177,
+              "strong": 65
+            },
+            "sla_violation_rate": 0.01,
+            "sla_violations": 3,
+            "err_violation_rate": 0.0,
+            "err_violations": 0,
+            "avg_latency_ms": 0.03773,
+            "p95_latency_ms": 0.118
+          },
+          "diff_from_prev": "--- router_r2.py\n+++ r3_cand_b.py\n@@ -1,3 +1,3 @@\n-\"\"\"Round 2 Candidate B: interaction-aware rule router preventing medium/easy spillovers.\"\"\"\n+\"\"\"Round 3 Candidate B: anti-confounder rules + reward-calibrated SLA latency buffers.\"\"\"\n \n from schema import TIERS, RequestContext, Tier\n@@ -6,17 +6,21 @@\n LAT_BASE: dict[Tier, float] = {\"cheap\": 220.0, \"mid\": 560.0, \"strong\": 1450.0}\n LAT_SLOPE: dict[Tier, float] = {\"cheap\": 0.05, \"mid\": 0.11, \"strong\": 0.24}\n-LAT_BUFFER: dict[Tier, float] = {\"cheap\": 1.25, \"mid\": 1.18, \"strong\": 1.22}\n+# Tighter break-even buffers for mid/strong where quality gain outweighs tail-jitter risk.\n+LAT_BUFFER: dict[Tier, float] = {\"cheap\": 1.25, \"mid\": 1.11, \"strong\": 1.17}\n RANK: dict[Tier, int] = {\"cheap\": 0, \"mid\": 1, \"strong\": 2}\n \n EASY_CUES = (\n     \"summarize\", \"condense\", \"tl;dr\", \"bullet\", \"translate\", \"grammar\",\n-    \"sentiment\", \"beginner\", \"simple\", \"plain-english\", \"t\u00f3m t\u1eaft\", \"d\u1ecbch\",\n-    \"r\u00fat g\u1ecdn\", \"what does\", \"stand for\", \"tiny json\", \"syntax error\",\n-    \"spelling\", \"g\u1ea1ch \u0111\u1ea7u d\u00f2ng\",\n+    \"sentiment\", \"beginner\", \"simple terms\", \"plain-english\", \"plain text\",\n+    \"t\u00f3m t\u1eaft\", \"d\u1ecbch\", \"r\u00fat g\u1ecdn\", \"what does\", \"stand for\", \"acronym\",\n+    \"tiny json\", \"syntax error\", \"spelling\", \"g\u1ea1ch \u0111\u1ea7u d\u00f2ng\",\n+    \"one-paragraph\", \"1-sentence\", \"2-sentence\", \"difference between\",\n+    \"short \", \"brief\",\n )\n MED_CUES = (\n-    \"email\", \"extract\", \"parse\", \"json object\", \"sql\", \"python\", \"typescript\",\n-    \"refactor\", \"checklist\", \"comparison\", \"vi\u1ebft email\", \"so\u1ea1n email\",\n-    \"tinh ch\u1ec9nh\", \"k\u1ebf ho\u1ea1ch\", \"runbook\", \"helper\", \"validation\",\n+    \"email\", \"parse the\", \"json object\", \"as valid json\", \"json with keys\",\n+    \"matching keys\", \"sql query\", \"python function\", \"typescript interface\",\n+    \"refactor\", \"checklist\", \"comparison table\", \"vi\u1ebft email\", \"so\u1ea1n email\",\n+    \"tinh ch\u1ec9nh\", \"k\u1ebf ho\u1ea1ch\", \"validation helper\",\n )\n HARD_CUES = (\n@@ -57,5 +61,4 @@\n     hard_n = _count_any(text, HARD_CUES)\n \n-    # Hard signals take top priority (even if prompt mentions short/simple wording).\n     if ctx.history_turns >= 7:\n         return \"strong\"\n@@ -65,11 +68,9 @@\n         return \"strong\"\n \n-    # Long extractive summaries & simple tech confounders stay cheap even with high tokens or flag.\n     if is_easy and not is_med:\n         return \"cheap\"\n-    if is_easy and (\"summary\" in text or \"summarize\" in text or \"tl;dr\" in text or \"t\u00f3m t\u1eaft\" in text):\n+    if (\"bullet\" in text or \"tl;dr\" in text or \"headlines\" in text or \"t\u00f3m t\u1eaft\" in text) and not is_med:\n         return \"cheap\"\n \n-    # Medium code/JSON/email/multiturn stay on mid instead of spilling into strong.\n     if is_med:\n         return \"mid\"\n"
+        },
+        {
+          "name": "r3_cand_c",
+          "pytest_ok": true,
+          "eligible": true,
+          "overfit_rejected": false,
+          "dev_val_gap": -0.003481,
+          "loc": 108,
+          "dev": {
+            "split": "dev",
+            "router": "/home/antigravity/heuristic-router/router.py",
+            "n_records": 500,
+            "loc": 108,
+            "avg_score": 0.602519,
+            "quality_pass_rate": 0.714,
+            "cost_savings_pct": 57.24,
+            "tier_dist": {
+              "cheap": 25.2,
+              "mid": 52.6,
+              "strong": 22.2
+            },
+            "tier_counts": {
+              "cheap": 126,
+              "mid": 263,
+              "strong": 111
+            },
+            "sla_violation_rate": 0.004,
+            "sla_violations": 2,
+            "err_violation_rate": 0.0,
+            "err_violations": 0,
+            "avg_latency_ms": 0.03685,
+            "p95_latency_ms": 0.11465
+          },
+          "val": {
+            "split": "val",
+            "router": "/home/antigravity/heuristic-router/router.py",
+            "n_records": 300,
+            "loc": 108,
+            "avg_score": 0.606,
+            "quality_pass_rate": 0.723333,
+            "cost_savings_pct": 57.3,
+            "tier_dist": {
+              "cheap": 20.67,
+              "mid": 58.0,
+              "strong": 21.33
+            },
+            "tier_counts": {
+              "cheap": 62,
+              "mid": 174,
+              "strong": 64
+            },
+            "sla_violation_rate": 0.006667,
+            "sla_violations": 2,
+            "err_violation_rate": 0.0,
+            "err_violations": 0,
+            "avg_latency_ms": 0.03647,
+            "p95_latency_ms": 0.11912
+          },
+          "diff_from_prev": "--- router_r2.py\n+++ r3_cand_c.py\n@@ -1,22 +1,35 @@\n-\"\"\"Round 2 Candidate B: interaction-aware rule router preventing medium/easy spillovers.\"\"\"\n+\"\"\"Round 3 Candidate C: hybrid intent profiler + expected-utility SLA/outage optimizer.\"\"\"\n+\n+import math\n \n from schema import TIERS, RequestContext, Tier\n \n ERR_LIMIT = 0.1\n+NORM_COST: dict[Tier, float] = {\"cheap\": 0.03, \"mid\": 0.21, \"strong\": 1.00}\n LAT_BASE: dict[Tier, float] = {\"cheap\": 220.0, \"mid\": 560.0, \"strong\": 1450.0}\n LAT_SLOPE: dict[Tier, float] = {\"cheap\": 0.05, \"mid\": 0.11, \"strong\": 0.24}\n-LAT_BUFFER: dict[Tier, float] = {\"cheap\": 1.25, \"mid\": 1.18, \"strong\": 1.22}\n-RANK: dict[Tier, int] = {\"cheap\": 0, \"mid\": 1, \"strong\": 2}\n+LAT_SIGMA: dict[Tier, float] = {\"cheap\": 0.17, \"mid\": 0.18, \"strong\": 0.19}\n+\n+# Prior pass probabilities P(quality=1 | profile, tier) estimated from typical API behavior.\n+PROFILE_QUALITY: dict[str, dict[Tier, float]] = {\n+    \"easy\": {\"cheap\": 0.89, \"mid\": 0.94, \"strong\": 0.95},\n+    \"easy_long\": {\"cheap\": 0.80, \"mid\": 0.92, \"strong\": 0.94},\n+    \"medium\": {\"cheap\": 0.28, \"mid\": 0.84, \"strong\": 0.93},\n+    \"hard\": {\"cheap\": 0.08, \"mid\": 0.28, \"strong\": 0.86},\n+}\n \n EASY_CUES = (\n     \"summarize\", \"condense\", \"tl;dr\", \"bullet\", \"translate\", \"grammar\",\n-    \"sentiment\", \"beginner\", \"simple\", \"plain-english\", \"t\u00f3m t\u1eaft\", \"d\u1ecbch\",\n-    \"r\u00fat g\u1ecdn\", \"what does\", \"stand for\", \"tiny json\", \"syntax error\",\n-    \"spelling\", \"g\u1ea1ch \u0111\u1ea7u d\u00f2ng\",\n+    \"sentiment\", \"beginner\", \"simple terms\", \"plain-english\", \"plain text\",\n+    \"t\u00f3m t\u1eaft\", \"d\u1ecbch\", \"r\u00fat g\u1ecdn\", \"what does\", \"stand for\", \"acronym\",\n+    \"tiny json\", \"syntax error\", \"spelling\", \"g\u1ea1ch \u0111\u1ea7u d\u00f2ng\",\n+    \"one-paragraph\", \"1-sentence\", \"2-sentence\", \"difference between\",\n+    \"short \", \"brief\",\n )\n MED_CUES = (\n-    \"email\", \"extract\", \"parse\", \"json object\", \"sql\", \"python\", \"typescript\",\n-    \"refactor\", \"checklist\", \"comparison\", \"vi\u1ebft email\", \"so\u1ea1n email\",\n-    \"tinh ch\u1ec9nh\", \"k\u1ebf ho\u1ea1ch\", \"runbook\", \"helper\", \"validation\",\n+    \"email\", \"parse the\", \"json object\", \"as valid json\", \"json with keys\",\n+    \"matching keys\", \"sql query\", \"python function\", \"typescript interface\",\n+    \"refactor\", \"checklist\", \"comparison table\", \"vi\u1ebft email\", \"so\u1ea1n email\",\n+    \"tinh ch\u1ec9nh\", \"k\u1ebf ho\u1ea1ch\", \"validation helper\",\n )\n HARD_CUES = (\n@@ -47,9 +60,5 @@\n \n \n-def _est_safe_lat(tier: Tier, prompt_tokens: int) -> float:\n-    return (LAT_BASE[tier] + LAT_SLOPE[tier] * prompt_tokens) * LAT_BUFFER[tier]\n-\n-\n-def _pick_desired(ctx: RequestContext) -> Tier:\n+def _classify_profile(ctx: RequestContext) -> str:\n     text = ctx.prompt_text.lower()\n     is_easy = _has_any(text, EASY_CUES)\n@@ -57,51 +66,43 @@\n     hard_n = _count_any(text, HARD_CUES)\n \n-    # Hard signals take top priority (even if prompt mentions short/simple wording).\n-    if ctx.history_turns >= 7:\n-        return \"strong\"\n-    if hard_n >= 2:\n-        return \"strong\"\n+    if ctx.history_turns >= 7 or hard_n >= 2:\n+        return \"hard\"\n     if hard_n == 1 and (ctx.prompt_tokens >= 200 or ctx.history_turns >= 2 or ctx.user_tier == \"paid\"):\n-        return \"strong\"\n+        return \"hard\"\n \n-    # Long extractive summaries & simple tech confounders stay cheap even with high tokens or flag.\n     if is_easy and not is_med:\n-        return \"cheap\"\n-    if is_easy and (\"summary\" in text or \"summarize\" in text or \"tl;dr\" in text or \"t\u00f3m t\u1eaft\" in text):\n-        return \"cheap\"\n+        return \"easy_long\" if ctx.prompt_tokens >= 450 else \"easy\"\n+    if (\"bullet\" in text or \"tl;dr\" in text or \"headlines\" in text or \"t\u00f3m t\u1eaft\" in text) and not is_med:\n+        return \"easy_long\" if ctx.prompt_tokens >= 450 else \"easy\"\n \n-    # Medium code/JSON/email/multiturn stay on mid instead of spilling into strong.\n-    if is_med:\n-        return \"mid\"\n-    if ctx.history_turns >= 3:\n-        return \"mid\"\n+    if is_med or ctx.history_turns >= 3:\n+        return \"medium\"\n     if ctx.has_code_or_json and not is_easy:\n-        return \"mid\"\n-    if ctx.prompt_tokens >= 320 and ctx.user_tier == \"paid\":\n-        return \"mid\"\n-    if ctx.prompt_tokens >= 480:\n-        return \"mid\"\n-    return \"cheap\"\n+        return \"medium\"\n+    if (ctx.prompt_tokens >= 320 and ctx.user_tier == \"paid\") or ctx.prompt_tokens >= 480:\n+        return \"medium\"\n+    return \"easy\"\n+\n+\n+def _p_sla_breach(tier: Tier, prompt_tokens: int, sla_max_ms: int) -> float:\n+    if sla_max_ms <= 0:\n+        return 1.0\n+    mu = LAT_BASE[tier] + LAT_SLOPE[tier] * prompt_tokens\n+    z = (math.log(sla_max_ms) - math.log(mu)) / LAT_SIGMA[tier]\n+    return 0.5 * (1.0 - math.erf(z / 1.4142135623730951))\n \n \n def route(ctx: RequestContext) -> Tier:\n-    desired = _pick_desired(ctx)\n-    rates = ctx.current_error_rate\n-    feasible = [\n-        t for t in TIERS\n-        if rates.get(t, 0.0) <= ERR_LIMIT\n-        and _est_safe_lat(t, ctx.prompt_tokens) <= ctx.sla_max_ms\n-    ]\n-    if desired in feasible:\n-        return desired\n-    if feasible:\n-        dr = RANK[desired]\n-        higher = [t for t in feasible if RANK[t] > dr]\n-        if higher:\n-            return min(higher, key=lambda t: RANK[t])\n-        return max(feasible, key=lambda t: RANK[t])\n+    profile = _classify_profile(ctx)\n+    q_prior = PROFILE_QUALITY[profile]\n+    best_tier: Tier = \"cheap\"\n+    best_util = -1e18\n \n-    healthy = [t for t in TIERS if rates.get(t, 0.0) <= ERR_LIMIT]\n-    if healthy:\n-        return min(healthy, key=lambda t: _est_safe_lat(t, ctx.prompt_tokens))\n-    return min(TIERS, key=lambda t: (rates.get(t, 1.0), RANK[t]))\n+    for tier in TIERS:\n+        p_breach = _p_sla_breach(tier, ctx.prompt_tokens, ctx.sla_max_ms)\n+        err_pen = 3.0 if ctx.current_error_rate.get(tier, 0.0) > ERR_LIMIT else 0.0\n+        util = q_prior[tier] - 0.3 * NORM_COST[tier] - 2.0 * p_breach - err_pen\n+        if util > best_util:\n+            best_util = util\n+            best_tier = tier\n+    return best_tier\n"
+        }
+      ],
+      "selected": {
+        "name": "r3_cand_a",
+        "pytest_ok": true,
+        "eligible": true,
+        "overfit_rejected": false,
+        "dev_val_gap": -0.011563,
+        "loc": 109,
+        "dev": {
+          "split": "dev",
+          "router": "/home/antigravity/heuristic-router/router.py",
+          "n_records": 500,
+          "loc": 109,
+          "avg_score": 0.595812,
+          "quality_pass_rate": 0.706,
+          "cost_savings_pct": 57.83,
+          "tier_dist": {
+            "cheap": 25.0,
+            "mid": 53.4,
+            "strong": 21.6
+          },
+          "tier_counts": {
+            "cheap": 125,
+            "mid": 267,
+            "strong": 108
+          },
+          "sla_violation_rate": 0.004,
+          "sla_violations": 2,
+          "err_violation_rate": 0.0,
+          "err_violations": 0,
+          "avg_latency_ms": 0.03549,
+          "p95_latency_ms": 0.11905
+        },
+        "val": {
+          "split": "val",
+          "router": "/home/antigravity/heuristic-router/router.py",
+          "n_records": 300,
+          "loc": 109,
+          "avg_score": 0.607375,
+          "quality_pass_rate": 0.716667,
+          "cost_savings_pct": 57.97,
+          "tier_dist": {
+            "cheap": 20.33,
+            "mid": 59.0,
+            "strong": 20.67
+          },
+          "tier_counts": {
+            "cheap": 61,
+            "mid": 177,
+            "strong": 62
+          },
+          "sla_violation_rate": 0.003333,
+          "sla_violations": 1,
+          "err_violation_rate": 0.0,
+          "err_violations": 0,
+          "avg_latency_ms": 0.04218,
+          "p95_latency_ms": 0.12952
+        },
+        "diff_from_prev": "--- router_r2.py\n+++ r3_cand_a.py\n@@ -1,3 +1,3 @@\n-\"\"\"Round 2 Candidate B: interaction-aware rule router preventing medium/easy spillovers.\"\"\"\n+\"\"\"Round 3 Candidate A: refined anti-confounder rules (fixes python/sql/extract collisions).\"\"\"\n \n from schema import TIERS, RequestContext, Tier\n@@ -11,12 +11,16 @@\n EASY_CUES = (\n     \"summarize\", \"condense\", \"tl;dr\", \"bullet\", \"translate\", \"grammar\",\n-    \"sentiment\", \"beginner\", \"simple\", \"plain-english\", \"t\u00f3m t\u1eaft\", \"d\u1ecbch\",\n-    \"r\u00fat g\u1ecdn\", \"what does\", \"stand for\", \"tiny json\", \"syntax error\",\n-    \"spelling\", \"g\u1ea1ch \u0111\u1ea7u d\u00f2ng\",\n+    \"sentiment\", \"beginner\", \"simple terms\", \"plain-english\", \"plain text\",\n+    \"t\u00f3m t\u1eaft\", \"d\u1ecbch\", \"r\u00fat g\u1ecdn\", \"what does\", \"stand for\", \"acronym\",\n+    \"tiny json\", \"syntax error\", \"spelling\", \"g\u1ea1ch \u0111\u1ea7u d\u00f2ng\",\n+    \"one-paragraph\", \"1-sentence\", \"2-sentence\", \"difference between\",\n+    \"short \", \"brief\",\n )\n+# Action-oriented medium cues (avoid bare \"python\"/\"sql\"/\"extract\" collisions).\n MED_CUES = (\n-    \"email\", \"extract\", \"parse\", \"json object\", \"sql\", \"python\", \"typescript\",\n-    \"refactor\", \"checklist\", \"comparison\", \"vi\u1ebft email\", \"so\u1ea1n email\",\n-    \"tinh ch\u1ec9nh\", \"k\u1ebf ho\u1ea1ch\", \"runbook\", \"helper\", \"validation\",\n+    \"email\", \"parse the\", \"json object\", \"as valid json\", \"json with keys\",\n+    \"matching keys\", \"sql query\", \"python function\", \"typescript interface\",\n+    \"refactor\", \"checklist\", \"comparison table\", \"vi\u1ebft email\", \"so\u1ea1n email\",\n+    \"tinh ch\u1ec9nh\", \"k\u1ebf ho\u1ea1ch\", \"validation helper\",\n )\n HARD_CUES = (\n@@ -57,5 +61,4 @@\n     hard_n = _count_any(text, HARD_CUES)\n \n-    # Hard signals take top priority (even if prompt mentions short/simple wording).\n     if ctx.history_turns >= 7:\n         return \"strong\"\n@@ -65,11 +68,10 @@\n         return \"strong\"\n \n-    # Long extractive summaries & simple tech confounders stay cheap even with high tokens or flag.\n+    # Explicit easy/summary/confounder cues stay on cheap unless genuine medium task cues appear.\n     if is_easy and not is_med:\n         return \"cheap\"\n-    if is_easy and (\"summary\" in text or \"summarize\" in text or \"tl;dr\" in text or \"t\u00f3m t\u1eaft\" in text):\n+    if (\"bullet\" in text or \"tl;dr\" in text or \"headlines\" in text or \"t\u00f3m t\u1eaft\" in text) and not is_med:\n         return \"cheap\"\n \n-    # Medium code/JSON/email/multiturn stay on mid instead of spilling into strong.\n     if is_med:\n         return \"mid\"\n"
+      },
+      "decision_note": "Selected r3_cand_a (highest eligible val score 0.6074 >= prev 0.6059)."
+    }
+  ],
+  "holdout": {
+    "split": "holdout",
+    "router": "router.py",
+    "n_records": 200,
+    "loc": 109,
+    "avg_score": 0.5458,
+    "quality_pass_rate": 0.64,
+    "cost_savings_pct": 62.95,
+    "tier_dist": {
+      "cheap": 32.5,
+      "mid": 47.5,
+      "strong": 20.0
+    },
+    "sla_violations": 0,
+    "sla_violation_rate": 0.0,
+    "err_violations": 0,
+    "err_violation_rate": 0.0,
+    "avg_latency_ms": 0.0447,
+    "p95_latency_ms": 0.15
+  }
+}
