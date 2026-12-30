@@ -1,21 +1,26 @@
-"""Independent evaluator and AST contract guard for heuristic-router.
+"""Independent evaluator and multi-layer sandbox guard for heuristic-router.
 
 CLI:
     python eval.py --split dev|val|holdout --router router.py [--data-dir data] [--json]
 
 Guarantees:
-  - Rejects non-stdlib imports, OS/IO/network/nondeterminism modules, forbidden
-    builtins, dunder escapes, >150 physical lines, crashes, invalid tiers, or
-    mean latency >= 2.0 ms with SCORE: -9999.0 and exit code 1.
-  - On --split val and --split holdout, prints ONLY aggregate metrics (never any
-    per-request error details, IDs, or prompts).
+  - Strict allowlist AST validation (no denylist gaps like codecs.open or
+    posixpath.os), blocking private/dunder attributes, format-string escapes,
+    and module re-exports.
+  - Runtime restricted __builtins__ + immutable RequestContext + pre-call
+    snapshot scoring so candidate routers cannot tamper with context or I/O.
+  - Enforces <=150 physical lines, mean split latency < 2.0 ms, AND worst-case
+    large-prompt latency (50KB & 800KB) < 2.0 ms so O(N) scans cannot pass.
+  - Reports comparison + paired 95% CI against a strong operational baseline
+    ("always-mid + error/SLA filter") alongside naive always-strong cost savings.
+  - On --split val and --split holdout, prints ONLY aggregate metrics.
 """
 
 from __future__ import annotations
 
 import argparse
 import ast
-import importlib.util
+import builtins
 import json
 import math
 import sys
@@ -31,95 +36,72 @@ from schema import TIERS, RequestContext, Tier
 
 MAX_LOC = 150
 MAX_AVG_LATENCY_MS = 2.0
+MAX_STRESS_LATENCY_MS = 2.0
 ERROR_RATE_THRESHOLD = 0.1
 TIER_RANK: dict[Tier, int] = {"cheap": 0, "mid": 1, "strong": 2}
 
-FORBIDDEN_STDLIB: frozenset[str] = frozenset(
+# Strict allowlist of pure-computation imports (verified free of I/O & module leaks).
+ALLOWED_BARE_IMPORTS: frozenset[str] = frozenset(
     {
-        "os",
-        "posix",
-        "nt",
-        "pathlib",
-        "shutil",
-        "glob",
-        "fnmatch",
-        "tempfile",
-        "io",
-        "fileinput",
-        "stat",
-        "linecache",
-        "mmap",
-        "fcntl",
-        "resource",
-        "subprocess",
-        "multiprocessing",
-        "threading",
-        "concurrent",
-        "asyncio",
-        "signal",
-        "pty",
-        "tty",
-        "termios",
-        "syslog",
-        "pwd",
-        "grp",
-        "ctypes",
-        "sys",
-        "builtins",
-        "importlib",
-        "pkgutil",
-        "runpy",
-        "code",
-        "codeop",
-        "inspect",
-        "gc",
-        "traceback",
-        "faulthandler",
-        "venv",
-        "ensurepip",
-        "socket",
-        "ssl",
-        "http",
-        "urllib",
-        "ftplib",
-        "poplib",
-        "imaplib",
-        "smtplib",
-        "telnetlib",
-        "xmlrpc",
-        "socketserver",
-        "webbrowser",
-        "wsgiref",
-        "select",
-        "selectors",
-        "ipaddress",
-        "sqlite3",
-        "dbm",
-        "shelve",
-        "pickle",
-        "marshal",
-        "gzip",
-        "bz2",
-        "lzma",
-        "zipfile",
-        "tarfile",
-        "csv",
-        "configparser",
-        "logging",
-        "random",
-        "secrets",
-        "time",
-        "datetime",
-        "uuid",
-        "pdb",
-        "bdb",
-        "profile",
-        "cProfile",
-        "timeit",
-        "trace",
-        "unittest",
+        "schema",
+        "math",
+        "re",
+        "unicodedata",
+        "itertools",
+        "operator",
+        "string",
+        "bisect",
+        "heapq",
     }
 )
+
+ALLOWED_FROM_IMPORTS: dict[str, frozenset[str] | None] = {
+    "__future__": frozenset({"annotations"}),
+    "schema": frozenset({"RequestContext", "Tier", "TIERS"}),
+    "math": None,
+    "re": frozenset(
+        {
+            "compile",
+            "search",
+            "match",
+            "fullmatch",
+            "findall",
+            "finditer",
+            "sub",
+            "split",
+            "escape",
+            "Pattern",
+            "Match",
+            "IGNORECASE",
+            "MULTILINE",
+            "DOTALL",
+            "UNICODE",
+            "ASCII",
+            "VERBOSE",
+        }
+    ),
+    "unicodedata": None,
+    "typing": frozenset(
+        {
+            "Literal",
+            "Final",
+            "Any",
+            "Mapping",
+            "Sequence",
+            "Callable",
+            "NamedTuple",
+            "TypedDict",
+            "cast",
+        }
+    ),
+    "collections": frozenset({"Counter", "defaultdict", "deque", "namedtuple"}),
+    "itertools": None,
+    "functools": frozenset({"lru_cache", "cache", "reduce"}),
+    "operator": None,
+    "string": None,
+    "bisect": None,
+    "heapq": None,
+}
 
 FORBIDDEN_BUILTINS: frozenset[str] = frozenset(
     {
@@ -136,22 +118,125 @@ FORBIDDEN_BUILTINS: frozenset[str] = frozenset(
         "getattr",
         "setattr",
         "delattr",
+        "hasattr",
         "dir",
         "__builtins__",
         "memoryview",
+        "type",
+        "super",
+        "object",
+        "format",
+        "help",
+        "license",
+        "credits",
+        "copyright",
+        "exit",
+        "quit",
+        "print",
     }
 )
 
-ALLOWED_IMPORTS: frozenset[str] = (
-    (sys.stdlib_module_names - FORBIDDEN_STDLIB) | {"schema"}
+FORBIDDEN_ATTRS: frozenset[str] = frozenset(
+    {
+        "os",
+        "sys",
+        "io",
+        "open",
+        "bltns",
+        "builtins",
+        "enum",
+        "copyreg",
+        "codecs",
+        "abc",
+        "posix",
+        "nt",
+        "system",
+        "popen",
+        "spawn",
+        "fork",
+        "eval",
+        "exec",
+        "compile",
+        "globals",
+        "locals",
+        "vars",
+        "getattr",
+        "setattr",
+        "delattr",
+        "hasattr",
+        "dir",
+        "modules",
+        "import_module",
+        "load_module",
+        "exec_module",
+        "format",
+        "format_map",
+        "mro",
+        "subclasses",
+    }
+)
+
+SAFE_BUILTIN_NAMES: tuple[str, ...] = (
+    "abs",
+    "all",
+    "any",
+    "bool",
+    "chr",
+    "dict",
+    "divmod",
+    "enumerate",
+    "filter",
+    "float",
+    "frozenset",
+    "hash",
+    "hex",
+    "int",
+    "isinstance",
+    "issubclass",
+    "iter",
+    "len",
+    "list",
+    "map",
+    "max",
+    "min",
+    "next",
+    "oct",
+    "ord",
+    "pow",
+    "range",
+    "repr",
+    "reversed",
+    "round",
+    "set",
+    "slice",
+    "sorted",
+    "str",
+    "sum",
+    "tuple",
+    "zip",
+    "Exception",
+    "ValueError",
+    "KeyError",
+    "IndexError",
+    "TypeError",
+    "ZeroDivisionError",
+    "RuntimeError",
 )
 
 
+def _format_router_label(router_path: Path) -> str:
+    """Return a portable relative path without leaking host filesystem paths."""
+    try:
+        return router_path.resolve().relative_to(ROOT).as_posix()
+    except ValueError:
+        return router_path.name
+
+
 def validate_router_ast(router_path: Path) -> list[str]:
-    """Statically validate router.py against LOC, import, IO, and signature rules."""
+    """Statically validate router.py against LOC, strict allowlist, and AST rules."""
     violations: list[str] = []
     if not router_path.exists():
-        return [f"Router file not found: {router_path}"]
+        return [f"Router file not found: {router_path.name}"]
 
     source = router_path.read_text(encoding="utf-8")
     lines = source.splitlines()
@@ -159,7 +244,7 @@ def validate_router_ast(router_path: Path) -> list[str]:
         violations.append(f"Line count {len(lines)} exceeds limit of {MAX_LOC}")
 
     try:
-        tree = ast.parse(source, filename=str(router_path))
+        tree = ast.parse(source, filename=router_path.name)
     except SyntaxError as exc:
         return [f"SyntaxError at line {exc.lineno}: {exc.msg}"]
 
@@ -180,41 +265,112 @@ def validate_router_ast(router_path: Path) -> list[str]:
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                top_pkg = alias.name.split(".")[0]
-                if top_pkg not in ALLOWED_IMPORTS:
+                if alias.name not in ALLOWED_BARE_IMPORTS:
                     violations.append(f"Forbidden import '{alias.name}' at line {node.lineno}")
         elif isinstance(node, ast.ImportFrom):
             if node.level > 0:
                 violations.append(f"Relative import forbidden at line {node.lineno}")
-            else:
-                mod = node.module or ""
-                top_pkg = mod.split(".")[0]
-                if top_pkg not in ALLOWED_IMPORTS:
-                    violations.append(f"Forbidden import from '{mod}' at line {node.lineno}")
+                continue
+            mod = node.module or ""
+            if mod not in ALLOWED_FROM_IMPORTS:
+                violations.append(f"Forbidden import from '{mod}' at line {node.lineno}")
+                continue
+            allowed_syms = ALLOWED_FROM_IMPORTS[mod]
+            for alias in node.names:
+                sym = alias.name
+                if sym == "*":
+                    violations.append(f"Wildcard import forbidden at line {node.lineno}")
+                elif sym.startswith("_") or sym in FORBIDDEN_ATTRS or sym in FORBIDDEN_BUILTINS:
+                    violations.append(f"Forbidden symbol '{sym}' from '{mod}' at line {node.lineno}")
+                elif allowed_syms is not None and sym not in allowed_syms:
+                    violations.append(
+                        f"Symbol '{sym}' not in allowlist for '{mod}' at line {node.lineno}"
+                    )
         elif isinstance(node, ast.Name):
-            if node.id in FORBIDDEN_BUILTINS:
+            if node.id.startswith("__") or node.id in FORBIDDEN_BUILTINS:
                 violations.append(f"Forbidden identifier '{node.id}' at line {node.lineno}")
         elif isinstance(node, ast.Call):
-            if isinstance(node.func, ast.Name) and node.func.id in FORBIDDEN_BUILTINS:
+            if isinstance(node.func, ast.Name) and (
+                node.func.id.startswith("__") or node.func.id in FORBIDDEN_BUILTINS
+            ):
                 violations.append(f"Forbidden call '{node.func.id}()' at line {node.lineno}")
         elif isinstance(node, ast.Attribute):
-            if node.attr.startswith("__"):
-                violations.append(f"Forbidden dunder attribute '{node.attr}' at line {node.lineno}")
+            if node.attr.startswith("_"):
+                violations.append(
+                    f"Forbidden private/dunder attribute '{node.attr}' at line {node.lineno}"
+                )
+            elif node.attr in FORBIDDEN_ATTRS:
+                violations.append(f"Forbidden attribute '{node.attr}' at line {node.lineno}")
 
     return violations
 
 
+def _guarded_import(
+    name: str,
+    globals_dict: dict[str, Any] | None = None,
+    locals_dict: dict[str, Any] | None = None,
+    fromlist: tuple[str, ...] = (),
+    level: int = 0,
+) -> Any:
+    if level != 0:
+        raise ImportError("Relative imports are forbidden in router sandbox")
+    if not fromlist:
+        if name not in ALLOWED_BARE_IMPORTS:
+            raise ImportError(f"Module '{name}' is not in ALLOWED_BARE_IMPORTS")
+    else:
+        if name not in ALLOWED_FROM_IMPORTS:
+            raise ImportError(f"Module '{name}' is not in ALLOWED_FROM_IMPORTS")
+        allowed_syms = ALLOWED_FROM_IMPORTS[name]
+        for sym in fromlist:
+            if sym == "*" or sym.startswith("_") or sym in FORBIDDEN_ATTRS or sym in FORBIDDEN_BUILTINS:
+                raise ImportError(f"Symbol '{sym}' from '{name}' is forbidden")
+            if allowed_syms is not None and sym not in allowed_syms:
+                raise ImportError(f"Symbol '{sym}' is not permitted from '{name}'")
+    return builtins.__import__(name, globals_dict, locals_dict, fromlist, level)
+
+
 def load_route_fn(router_path: Path) -> Callable[[RequestContext], Tier]:
-    """Dynamically load route() from a validated router file."""
-    spec = importlib.util.spec_from_file_location("candidate_router", router_path)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"Could not create module spec for {router_path}")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    fn = getattr(module, "route", None)
+    """Execute validated router source in a restricted-builtins namespace."""
+    source = router_path.read_text(encoding="utf-8")
+    code_obj = builtins.compile(source, router_path.name, "exec")
+    safe_builtins: dict[str, Any] = {
+        k: getattr(builtins, k) for k in SAFE_BUILTIN_NAMES
+    }
+    safe_builtins["__import__"] = _guarded_import
+
+    namespace: dict[str, Any] = {
+        "__name__": "candidate_router",
+        "__builtins__": safe_builtins,
+    }
+    builtins.exec(code_obj, namespace, namespace)  # noqa: S102
+    fn = namespace.get("route")
     if not callable(fn):
         raise RuntimeError("Loaded module does not expose callable route()")
     return fn
+
+
+def filter_mid_baseline(ctx: RequestContext) -> Tier:
+    """Strong operational reference baseline: always-mid + outage/SLA filter."""
+    rates = ctx.current_error_rate
+    sla = ctx.sla_max_ms
+    min_sla: dict[Tier, int] = {"cheap": 0, "mid": 800, "strong": 2200}
+
+    feasible = [
+        t
+        for t in TIERS
+        if rates.get(t, 0.0) <= ERROR_RATE_THRESHOLD and sla >= min_sla[t]
+    ]
+    if "mid" in feasible:
+        return "mid"
+    if "cheap" in feasible:
+        return "cheap"
+    if "strong" in feasible:
+        return "strong"
+
+    healthy = [t for t in TIERS if rates.get(t, 0.0) <= ERROR_RATE_THRESHOLD]
+    if healthy:
+        return healthy[0]
+    return min(TIERS, key=lambda t: (rates.get(t, 1.0), TIER_RANK[t]))
 
 
 def score_request(
@@ -269,20 +425,51 @@ def _percentile(values: list[float], pct: float) -> float:
     return ordered[idx]
 
 
+def _measure_stress_latency_ms(route_fn: Callable[[RequestContext], Tier]) -> dict[str, float]:
+    """Probe worst-case latency on 50KB and 800KB payloads to reject O(N) scans."""
+    results: dict[str, float] = {}
+    for label, n_chars in (("50kb", 50_000), ("800kb", 800_000)):
+        block = "Summarize attached operational log:\n" + ("alpha beta 1234 " * (n_chars // 16))
+        ctx = RequestContext(
+            prompt_text=block[:n_chars],
+            prompt_tokens=max(1, n_chars // 4),
+            history_turns=2,
+            has_code_or_json=False,
+            user_tier="paid",
+            sla_max_ms=4000,
+            current_error_rate={"cheap": 0.01, "mid": 0.02, "strong": 0.01},
+        )
+        route_fn(ctx)  # Warmup call
+        samples: list[float] = []
+        for _ in range(5):
+            t0 = time.perf_counter()
+            chosen = route_fn(ctx)
+            samples.append((time.perf_counter() - t0) * 1000.0)
+            if chosen not in TIERS:
+                raise RuntimeError(f"Invalid tier on {label} stress probe: {chosen!r}")
+        results[label] = sum(samples) / len(samples)
+    return results
+
+
 def evaluate(
     split: str,
     router_path: Path,
     data_dir: Path,
 ) -> tuple[int, dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
-    """Run AST checks and evaluate router on requested split."""
+    """Run AST/runtime guards and evaluate router on requested split."""
     violations = validate_router_ast(router_path)
     if violations:
-        return 1, {"error": "AST/Contract violation", "violations": violations, "avg_score": -9999.0}, [], []
+        return (
+            1,
+            {"error": "AST/Contract violation", "violations": violations, "avg_score": -9999.0},
+            [],
+            [],
+        )
 
     loc = len(router_path.read_text(encoding="utf-8").splitlines())
     dataset_path = data_dir / f"{split}.jsonl"
     if not dataset_path.exists():
-        return 1, {"error": f"Dataset not found: {dataset_path}", "avg_score": -9999.0}, [], []
+        return 1, {"error": f"Dataset not found: {split}.jsonl", "avg_score": -9999.0}, [], []
 
     try:
         route_fn = load_route_fn(router_path)
@@ -297,11 +484,13 @@ def evaluate(
                 records.append(json.loads(line))
 
     if not records:
-        return 1, {"error": f"Empty dataset: {dataset_path}", "avg_score": -9999.0}, [], []
+        return 1, {"error": f"Empty dataset: {split}.jsonl", "avg_score": -9999.0}, [], []
 
     latencies_ms: list[float] = []
     tier_counts: dict[str, int] = {t: 0 for t in TIERS}
     total_score = 0.0
+    total_filter_mid_score = 0.0
+    diffs_vs_filter_mid: list[float] = []
     total_quality = 0.0
     total_cost = 0.0
     total_strong_cost = 0.0
@@ -311,11 +500,14 @@ def evaluate(
     over_cases: list[dict[str, Any]] = []
 
     for rec in records:
-        ctx = RequestContext.from_dict(rec["context"])
+        # Independent immutable contexts for scoring vs untrusted router execution.
+        eval_ctx = RequestContext.from_dict(rec["context"])
+        router_ctx = RequestContext.from_dict(rec["context"])
         gt = rec["ground_truth"]
+
         t0 = time.perf_counter()
         try:
-            chosen = route_fn(ctx)
+            chosen = route_fn(router_ctx)
         except Exception as exc:  # noqa: BLE001
             return 1, {"error": f"Runtime exception in route(): {exc}", "avg_score": -9999.0}, [], []
         dt_ms = (time.perf_counter() - t0) * 1000.0
@@ -324,9 +516,14 @@ def evaluate(
         if chosen not in TIERS:
             return 1, {"error": f"Invalid tier returned: {chosen!r}", "avg_score": -9999.0}, [], []
 
-        info = score_request(ctx, gt, chosen)
+        info = score_request(eval_ctx, gt, chosen)
+        fmid_choice = filter_mid_baseline(eval_ctx)
+        fmid_info = score_request(eval_ctx, gt, fmid_choice)
+
         tier_counts[chosen] += 1
         total_score += info["score"]
+        total_filter_mid_score += fmid_info["score"]
+        diffs_vs_filter_mid.append(info["score"] - fmid_info["score"])
         total_quality += info["quality"]
         total_cost += info["cost_usd"]
         total_strong_cost += info["strong_cost_usd"]
@@ -336,10 +533,10 @@ def evaluate(
             err_violations += 1
 
         if split == "dev":
-            best_tier, best_info = _best_tier_for_record(ctx, gt)
+            best_tier, best_info = _best_tier_for_record(eval_ctx, gt)
             regret = best_info["score"] - info["score"]
             if regret > 1e-9:
-                snippet = " ".join(ctx.prompt_text.split())[:220]
+                snippet = " ".join(eval_ctx.prompt_text.split())[:220]
                 detail = {
                     "id": rec["id"],
                     "chosen": chosen,
@@ -350,15 +547,15 @@ def evaluate(
                     "chosen_quality": info["quality"],
                     "best_quality": best_info["quality"],
                     "chosen_lat_ms": int(info["latency_ms"]),
-                    "sla_max_ms": ctx.sla_max_ms,
+                    "sla_max_ms": eval_ctx.sla_max_ms,
                     "sla_violated": info["sla_violated"],
-                    "chosen_err_rate": ctx.current_error_rate[chosen],
+                    "chosen_err_rate": float(eval_ctx.current_error_rate[chosen]),
                     "err_violated": info["err_violated"],
-                    "prompt_tokens": ctx.prompt_tokens,
-                    "history_turns": ctx.history_turns,
-                    "has_code_or_json": ctx.has_code_or_json,
-                    "user_tier": ctx.user_tier,
-                    "error_rates": ctx.current_error_rate,
+                    "prompt_tokens": eval_ctx.prompt_tokens,
+                    "history_turns": eval_ctx.history_turns,
+                    "has_code_or_json": eval_ctx.has_code_or_json,
+                    "user_tier": eval_ctx.user_tier,
+                    "error_rates": dict(eval_ctx.current_error_rate),
                     "prompt_snippet": snippet,
                 }
                 if TIER_RANK[chosen] < TIER_RANK[best_tier]:
@@ -382,15 +579,50 @@ def evaluate(
             [],
         )
 
+    try:
+        stress_ms = _measure_stress_latency_ms(route_fn)
+    except Exception as exc:  # noqa: BLE001
+        return 1, {"error": f"Stress probe failure: {exc}", "avg_score": -9999.0}, [], []
+
+    for label, val_ms in stress_ms.items():
+        if val_ms >= MAX_STRESS_LATENCY_MS:
+            return (
+                1,
+                {
+                    "error": (
+                        f"Large-prompt ({label}) latency {val_ms:.4f} ms >= "
+                        f"{MAX_STRESS_LATENCY_MS} ms limit"
+                    ),
+                    "avg_score": -9999.0,
+                    "stress_latency_ms": {k: round(v, 5) for k, v in stress_ms.items()},
+                },
+                [],
+                [],
+            )
+
+    avg_score = total_score / n
+    fmid_avg = total_filter_mid_score / n
+    mean_gain = avg_score - fmid_avg
+    if n > 1:
+        var_diff = sum((d - mean_gain) ** 2 for d in diffs_vs_filter_mid) / (n - 1)
+        se_diff = math.sqrt(var_diff / n)
+    else:
+        se_diff = 0.0
+    ci95_low = mean_gain - 1.96 * se_diff
+    ci95_high = mean_gain + 1.96 * se_diff
+
     cost_savings_pct = (
         (1.0 - (total_cost / total_strong_cost)) * 100.0 if total_strong_cost > 0 else 0.0
     )
     summary: dict[str, Any] = {
         "split": split,
-        "router": str(router_path),
+        "router": _format_router_label(router_path),
         "n_records": n,
         "loc": loc,
-        "avg_score": round(total_score / n, 6),
+        "avg_score": round(avg_score, 6),
+        "filter_mid_baseline_score": round(fmid_avg, 6),
+        "gain_vs_filter_mid": round(mean_gain, 6),
+        "gain_vs_filter_mid_ci95": [round(ci95_low, 6), round(ci95_high, 6)],
         "quality_pass_rate": round(total_quality / n, 6),
         "cost_savings_pct": round(cost_savings_pct, 2),
         "tier_dist": {t: round(tier_counts[t] / n * 100.0, 2) for t in TIERS},
@@ -401,6 +633,8 @@ def evaluate(
         "err_violations": err_violations,
         "avg_latency_ms": round(avg_latency_ms, 5),
         "p95_latency_ms": round(p95_latency_ms, 5),
+        "stress_50kb_ms": round(stress_ms["50kb"], 5),
+        "stress_800kb_ms": round(stress_ms["800kb"], 5),
     }
 
     under_cases.sort(key=lambda d: d["regret"], reverse=True)
@@ -458,31 +692,39 @@ def main() -> None:
         sys.exit(code)
 
     if args.json:
-        # Never leak individual cases on val/holdout (or even in JSON mode unless dev needed).
         print(json.dumps(summary, indent=2))
         sys.exit(0)
 
-    print(f"=== Evaluation Report: split={summary['split']} | router={Path(summary['router']).name} ===")
-    print(f"  Records           : {summary['n_records']}")
-    print(f"  Router LOC        : {summary['loc']} / {MAX_LOC}")
-    print(f"  Avg Score         : {summary['avg_score']:.4f}")
-    print(f"  Quality Pass Rate : {summary['quality_pass_rate'] * 100:.2f}%")
-    print(f"  Cost Savings      : {summary['cost_savings_pct']:.2f}% vs always-strong")
+    ci_lo, ci_hi = summary["gain_vs_filter_mid_ci95"]
+    print(f"=== Evaluation Report: split={summary['split']} | router={summary['router']} ===")
+    print(f"  Records             : {summary['n_records']}")
+    print(f"  Router LOC          : {summary['loc']} / {MAX_LOC}")
+    print(f"  Avg Score           : {summary['avg_score']:.4f}")
     print(
-        f"  Tier Distribution : cheap={summary['tier_dist']['cheap']:.1f}% "
+        f"  Filter-Mid Baseline : {summary['filter_mid_baseline_score']:.4f} | "
+        f"Gain: {summary['gain_vs_filter_mid']:+.4f} (95% CI: [{ci_lo:+.4f}, {ci_hi:+.4f}])"
+    )
+    print(f"  Quality Pass Rate   : {summary['quality_pass_rate'] * 100:.2f}%")
+    print(f"  Cost Savings        : {summary['cost_savings_pct']:.2f}% vs always-strong")
+    print(
+        f"  Tier Distribution   : cheap={summary['tier_dist']['cheap']:.1f}% "
         f"| mid={summary['tier_dist']['mid']:.1f}% | strong={summary['tier_dist']['strong']:.1f}%"
     )
     print(
-        f"  SLA Violations    : {summary['sla_violations']}/{summary['n_records']} "
+        f"  SLA Violations      : {summary['sla_violations']}/{summary['n_records']} "
         f"({summary['sla_violation_rate'] * 100:.2f}%)"
     )
     print(
-        f"  Error Violations  : {summary['err_violations']}/{summary['n_records']} "
+        f"  Error Violations    : {summary['err_violations']}/{summary['n_records']} "
         f"({summary['err_violation_rate'] * 100:.2f}%)"
     )
     print(
-        f"  Route Latency     : avg={summary['avg_latency_ms']:.4f} ms | "
+        f"  Route Latency       : avg={summary['avg_latency_ms']:.4f} ms | "
         f"p95={summary['p95_latency_ms']:.4f} ms (limit < {MAX_AVG_LATENCY_MS:.1f} ms)"
+    )
+    print(
+        f"  Large-Prompt Probe  : 50KB={summary['stress_50kb_ms']:.4f} ms | "
+        f"800KB={summary['stress_800kb_ms']:.4f} ms (limit < {MAX_STRESS_LATENCY_MS:.1f} ms)"
     )
 
     if args.split == "dev":

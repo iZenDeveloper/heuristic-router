@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Literal
+from types import MappingProxyType
+from typing import Any, Literal, Mapping
 
 Tier = Literal["cheap", "mid", "strong"]
 TIERS: tuple[Tier, Tier, Tier] = ("cheap", "mid", "strong")
@@ -11,7 +12,11 @@ TIERS: tuple[Tier, Tier, Tier] = ("cheap", "mid", "strong")
 
 @dataclass(frozen=True)
 class RequestContext:
-    """Immutable routing context passed to router.route(ctx)."""
+    """Immutable routing context passed to router.route(ctx).
+
+    `current_error_rate` is wrapped in `MappingProxyType` at construction time
+    so candidate routers cannot mutate error rates in-place to evade penalties.
+    """
 
     prompt_text: str
     prompt_tokens: int
@@ -19,7 +24,13 @@ class RequestContext:
     has_code_or_json: bool
     user_tier: Literal["free", "paid"]
     sla_max_ms: int
-    current_error_rate: dict[str, float]
+    current_error_rate: Mapping[str, float]
+
+    def __post_init__(self) -> None:
+        frozen_rates = MappingProxyType(
+            {str(k): float(v) for k, v in dict(self.current_error_rate).items()}
+        )
+        object.__setattr__(self, "current_error_rate", frozen_rates)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> RequestContext:
