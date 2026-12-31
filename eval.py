@@ -1,18 +1,20 @@
-"""Independent evaluator and multi-layer sandbox guard for heuristic-router.
+"""Independent evaluator and subprocess-isolated sandbox for heuristic-router.
 
 CLI:
     python eval.py --split dev|val|holdout --router router.py [--data-dir data] [--json]
 
-Guarantees:
-  - Strict allowlist AST validation (no denylist gaps like codecs.open or
-    posixpath.os), blocking private/dunder attributes, format-string escapes,
-    and module re-exports.
-  - Runtime restricted __builtins__ + immutable RequestContext + pre-call
-    snapshot scoring so candidate routers cannot tamper with context or I/O.
+Isolation architecture:
+  - Primary boundary (OS process isolation): router.py executes ONLY inside a
+    dedicated `python -I` worker subprocess running in an empty temp cwd with
+    RLIMIT_NOFILE=(0, 0) (and best-effort RLIMIT_NPROC=(0, 0)) locked BEFORE
+    compiling or executing router source. The child process only receives
+    RequestContext payloads over stdin/stdout pipes and NEVER sees ground_truth,
+    eval.py, or any data/ path.
+  - Secondary defense-in-depth: strict AST allowlist (blocking operator/string,
+    frame/generator introspection attrs, all attribute stores/deletes, private
+    attrs, and format escapes) plus restricted runtime __builtins__.
   - Enforces <=150 physical lines, mean split latency < 2.0 ms, AND worst-case
-    large-prompt latency (50KB & 800KB) < 2.0 ms so O(N) scans cannot pass.
-  - Reports comparison + paired 95% CI against a strong operational baseline
-    ("always-mid + error/SLA filter") alongside naive always-strong cost savings.
+    large-prompt latency (50KB & 800KB) < 2.0 ms.
   - On --split val and --split holdout, prints ONLY aggregate metrics.
 """
 
@@ -20,13 +22,15 @@ from __future__ import annotations
 
 import argparse
 import ast
-import builtins
 import json
 import math
+import shutil
+import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
@@ -37,10 +41,12 @@ from schema import TIERS, RequestContext, Tier
 MAX_LOC = 150
 MAX_AVG_LATENCY_MS = 2.0
 MAX_STRESS_LATENCY_MS = 2.0
+MAX_STRESS_WALL_PER_CALL_MS = 10.0
+SANDBOX_TIMEOUT_S = 15.0
 ERROR_RATE_THRESHOLD = 0.1
 TIER_RANK: dict[Tier, int] = {"cheap": 0, "mid": 1, "strong": 2}
 
-# Strict allowlist of pure-computation imports (verified free of I/O & module leaks).
+# Strict allowlist of pure-computation imports (operator & string removed).
 ALLOWED_BARE_IMPORTS: frozenset[str] = frozenset(
     {
         "schema",
@@ -48,8 +54,6 @@ ALLOWED_BARE_IMPORTS: frozenset[str] = frozenset(
         "re",
         "unicodedata",
         "itertools",
-        "operator",
-        "string",
         "bisect",
         "heapq",
     }
@@ -97,8 +101,6 @@ ALLOWED_FROM_IMPORTS: dict[str, frozenset[str] | None] = {
     "collections": frozenset({"Counter", "defaultdict", "deque", "namedtuple"}),
     "itertools": None,
     "functools": frozenset({"lru_cache", "cache", "reduce"}),
-    "operator": None,
-    "string": None,
     "bisect": None,
     "heapq": None,
 }
@@ -173,55 +175,225 @@ FORBIDDEN_ATTRS: frozenset[str] = frozenset(
         "format_map",
         "mro",
         "subclasses",
+        "gi_frame",
+        "cr_frame",
+        "ag_frame",
+        "tb_frame",
+        "f_back",
+        "f_globals",
+        "f_locals",
+        "f_builtins",
+        "f_code",
+        "gi_code",
+        "cr_code",
+        "ag_code",
+        "tb_next",
+        "attrgetter",
+        "itemgetter",
+        "methodcaller",
+        "Formatter",
+        "get_field",
+        "vformat",
+        "from_dict",
     }
 )
 
-SAFE_BUILTIN_NAMES: tuple[str, ...] = (
-    "abs",
-    "all",
-    "any",
-    "bool",
-    "chr",
-    "dict",
-    "divmod",
-    "enumerate",
-    "filter",
-    "float",
-    "frozenset",
-    "hash",
-    "hex",
-    "int",
-    "isinstance",
-    "issubclass",
-    "iter",
-    "len",
-    "list",
-    "map",
-    "max",
-    "min",
-    "next",
-    "oct",
-    "ord",
-    "pow",
-    "range",
-    "repr",
-    "reversed",
-    "round",
-    "set",
-    "slice",
-    "sorted",
-    "str",
-    "sum",
-    "tuple",
-    "zip",
-    "Exception",
-    "ValueError",
-    "KeyError",
-    "IndexError",
-    "TypeError",
-    "ZeroDivisionError",
-    "RuntimeError",
+SANDBOX_WORKER_CODE = r"""
+import bisect
+import builtins
+import collections
+import dataclasses
+import functools
+import heapq
+import itertools
+import json
+import math
+import re
+import resource
+import sys
+import time
+import types
+import typing
+import unicodedata
+
+# Warm lazy codecs/regex caches before locking kernel file-descriptor limit to 0.
+unicodedata.normalize("NFC", "Tiếng Việt")
+re.compile(r"\btest\b", re.IGNORECASE).findall("test")
+"Tiếng Việt".encode("utf-8").decode("utf-8")
+
+ALLOWED_BARE = frozenset({"schema", "math", "re", "unicodedata", "itertools", "bisect", "heapq"})
+ALLOWED_FROM = {
+    "__future__": frozenset({"annotations"}),
+    "schema": frozenset({"RequestContext", "Tier", "TIERS"}),
+    "math": None,
+    "re": frozenset({
+        "compile", "search", "match", "fullmatch", "findall", "finditer", "sub",
+        "split", "escape", "Pattern", "Match", "IGNORECASE", "MULTILINE",
+        "DOTALL", "UNICODE", "ASCII", "VERBOSE",
+    }),
+    "unicodedata": None,
+    "typing": frozenset({
+        "Literal", "Final", "Any", "Mapping", "Sequence", "Callable",
+        "NamedTuple", "TypedDict", "cast",
+    }),
+    "collections": frozenset({"Counter", "defaultdict", "deque", "namedtuple"}),
+    "itertools": None,
+    "functools": frozenset({"lru_cache", "cache", "reduce"}),
+    "bisect": None,
+    "heapq": None,
+}
+SAFE_BUILTIN_NAMES = (
+    "abs", "all", "any", "bool", "chr", "dict", "divmod", "enumerate", "filter",
+    "float", "frozenset", "hash", "hex", "int", "isinstance", "issubclass", "iter",
+    "len", "list", "map", "max", "min", "next", "oct", "ord", "pow", "range",
+    "repr", "reversed", "round", "set", "slice", "sorted", "str", "sum", "tuple",
+    "zip", "Exception", "ValueError", "KeyError", "IndexError", "TypeError",
+    "ZeroDivisionError", "RuntimeError",
 )
+FORBIDDEN_SYMS = frozenset({
+    "os", "sys", "io", "open", "bltns", "builtins", "enum", "copyreg", "codecs",
+    "abc", "from_dict", "attrgetter", "Formatter", "get_field", "vformat",
+})
+
+def _main():
+    proto_in = sys.stdin
+    proto_out = sys.stdout
+    init_line = proto_in.readline()
+    if not init_line:
+        return
+    init = json.loads(init_line)
+
+    # Irreversibly block opening new files/dirs/sockets in this worker process.
+    resource.setrlimit(resource.RLIMIT_NOFILE, (0, 0))
+    try:
+        resource.setrlimit(resource.RLIMIT_NPROC, (0, 0))
+    except (ValueError, OSError):
+        pass
+
+    # Detach standard streams from router scope so stray prints cannot corrupt protocol.
+    sys.stdin = None
+    sys.stdout = None
+    sys.stderr = None
+
+    schema_mod = types.ModuleType("schema")
+    sys.modules["schema"] = schema_mod
+    builtins.exec(builtins.compile(init["schema_src"], "schema.py", "exec"), schema_mod.__dict__)
+    RequestContext = schema_mod.RequestContext
+    TIERS = schema_mod.TIERS
+
+    future_mod = types.ModuleType("__future__")
+    future_mod.annotations = __future_annotations__
+    allowed_mods = {
+        "__future__": future_mod,
+        "schema": schema_mod,
+        "math": math,
+        "re": re,
+        "unicodedata": unicodedata,
+        "typing": typing,
+        "collections": collections,
+        "itertools": itertools,
+        "functools": functools,
+        "bisect": bisect,
+        "heapq": heapq,
+    }
+
+    def guarded_import(name, globals_dict=None, locals_dict=None, fromlist=(), level=0):
+        if level != 0:
+            raise ImportError("Relative imports forbidden")
+        if not fromlist:
+            if name not in ALLOWED_BARE or name not in allowed_mods:
+                raise ImportError(f"Module '{name}' not allowed")
+            return allowed_mods[name]
+        if name not in ALLOWED_FROM or name not in allowed_mods:
+            raise ImportError(f"Module '{name}' not allowed")
+        allowed_syms = ALLOWED_FROM[name]
+        for sym in fromlist:
+            if sym == "*" or sym.startswith("_") or sym in FORBIDDEN_SYMS:
+                raise ImportError(f"Symbol '{sym}' from '{name}' forbidden")
+            if allowed_syms is not None and sym not in allowed_syms:
+                raise ImportError(f"Symbol '{sym}' not allowed from '{name}'")
+        return allowed_mods[name]
+
+    safe_builtins = {k: getattr(builtins, k) for k in SAFE_BUILTIN_NAMES}
+    safe_builtins["__import__"] = guarded_import
+
+    # Keep a dedicated immutable reference to from_dict so router monkeypatching cannot affect decoding.
+    ctx_cls = RequestContext
+    orig_from_dict = RequestContext.from_dict
+
+    def _send(payload):
+        proto_out.write(json.dumps(payload) + "\n")
+        proto_out.flush()
+
+    def _call_route(fn, ctx):
+        t0 = time.perf_counter()
+        out = fn(ctx)
+        return out, (time.perf_counter() - t0) * 1000.0
+
+    # Expose a minimal schema proxy copy to the router namespace without leaking internals.
+    router_ns = {"__name__": "candidate_router", "__builtins__": safe_builtins}
+    try:
+        code_obj = builtins.compile(init["router_src"], "router.py", "exec")
+        builtins.exec(code_obj, router_ns, router_ns)
+        route_fn = router_ns.get("route")
+        if not callable(route_fn):
+            raise RuntimeError("Loaded router does not expose callable route()")
+    except Exception as exc:
+        _send({"ready": False, "error": f"{type(exc).__name__}: {exc}"})
+        return
+
+    _send({"ready": True})
+
+    for line in proto_in:
+        if not line.strip():
+            continue
+        msg = json.loads(line)
+        cmd = msg.get("cmd")
+        if cmd == "shutdown":
+            break
+        try:
+            if cmd == "route":
+                ctx = orig_from_dict.__func__(ctx_cls, msg["context"])
+                tier, dt_ms = _call_route(route_fn, ctx)
+                if tier not in TIERS:
+                    _send({"ok": False, "error": f"Invalid tier returned: {tier!r}"})
+                    return
+                _send({"ok": True, "tier": tier, "dt_ms": dt_ms})
+            elif cmd == "stress":
+                n_chars = int(msg["size"])
+                block = "Summarize attached operational log:\n" + ("alpha beta 1234 " * (n_chars // 16))
+                ctx = ctx_cls(
+                    prompt_text=block[:n_chars],
+                    prompt_tokens=max(1, n_chars // 4),
+                    history_turns=2,
+                    has_code_or_json=False,
+                    user_tier="paid",
+                    sla_max_ms=4000,
+                    current_error_rate={"cheap": 0.01, "mid": 0.02, "strong": 0.01},
+                )
+                route_fn(ctx)
+                samples = []
+                tiers = []
+                for _ in range(5):
+                    tier, dt_ms = _call_route(route_fn, ctx)
+                    if tier not in TIERS:
+                        _send({"ok": False, "error": f"Invalid tier on stress probe: {tier!r}"})
+                        return
+                    samples.append(dt_ms)
+                    tiers.append(tier)
+                _send({"ok": True, "avg_ms": sum(samples) / len(samples), "tiers": tiers})
+            else:
+                _send({"ok": False, "error": f"Unknown cmd: {cmd!r}"})
+                return
+        except Exception as exc:
+            _send({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+            return
+
+import __future__ as _future_real
+__future_annotations__ = _future_real.annotations
+del _future_real
+_main()
+"""
 
 
 def _format_router_label(router_path: Path) -> str:
@@ -295,7 +467,11 @@ def validate_router_ast(router_path: Path) -> list[str]:
             ):
                 violations.append(f"Forbidden call '{node.func.id}()' at line {node.lineno}")
         elif isinstance(node, ast.Attribute):
-            if node.attr.startswith("_"):
+            if isinstance(node.ctx, (ast.Store, ast.Del)):
+                violations.append(
+                    f"Attribute assignment/deletion forbidden at line {node.lineno}"
+                )
+            elif node.attr.startswith("_"):
                 violations.append(
                     f"Forbidden private/dunder attribute '{node.attr}' at line {node.lineno}"
                 )
@@ -305,48 +481,92 @@ def validate_router_ast(router_path: Path) -> list[str]:
     return violations
 
 
-def _guarded_import(
-    name: str,
-    globals_dict: dict[str, Any] | None = None,
-    locals_dict: dict[str, Any] | None = None,
-    fromlist: tuple[str, ...] = (),
-    level: int = 0,
-) -> Any:
-    if level != 0:
-        raise ImportError("Relative imports are forbidden in router sandbox")
-    if not fromlist:
-        if name not in ALLOWED_BARE_IMPORTS:
-            raise ImportError(f"Module '{name}' is not in ALLOWED_BARE_IMPORTS")
-    else:
-        if name not in ALLOWED_FROM_IMPORTS:
-            raise ImportError(f"Module '{name}' is not in ALLOWED_FROM_IMPORTS")
-        allowed_syms = ALLOWED_FROM_IMPORTS[name]
-        for sym in fromlist:
-            if sym == "*" or sym.startswith("_") or sym in FORBIDDEN_ATTRS or sym in FORBIDDEN_BUILTINS:
-                raise ImportError(f"Symbol '{sym}' from '{name}' is forbidden")
-            if allowed_syms is not None and sym not in allowed_syms:
-                raise ImportError(f"Symbol '{sym}' is not permitted from '{name}'")
-    return builtins.__import__(name, globals_dict, locals_dict, fromlist, level)
+def run_in_sandbox_worker(
+    router_src: str,
+    context_dicts: list[dict[str, Any]],
+    stress_sizes: tuple[int, ...] = (50_000, 800_000),
+    timeout_s: float = SANDBOX_TIMEOUT_S,
+) -> tuple[list[Tier], list[float], dict[int, float]]:
+    """Run router_src in an isolated child process with RLIMIT_NOFILE=(0,0).
 
+    Never passes ground_truth or filesystem paths to the child process.
+    """
+    schema_src = (ROOT / "schema.py").read_text(encoding="utf-8")
+    empty_cwd = tempfile.mkdtemp(prefix="router_sbx_")
+    proc: subprocess.Popen[str] | None = None
+    deadline = time.monotonic() + timeout_s
 
-def load_route_fn(router_path: Path) -> Callable[[RequestContext], Tier]:
-    """Execute validated router source in a restricted-builtins namespace."""
-    source = router_path.read_text(encoding="utf-8")
-    code_obj = builtins.compile(source, router_path.name, "exec")
-    safe_builtins: dict[str, Any] = {
-        k: getattr(builtins, k) for k in SAFE_BUILTIN_NAMES
-    }
-    safe_builtins["__import__"] = _guarded_import
+    def _read_json_line() -> dict[str, Any]:
+        assert proc is not None and proc.stdout is not None
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"Sandbox worker exceeded {timeout_s:.1f}s timeout")
+        raw = proc.stdout.readline()
+        if not raw:
+            err_txt = ""
+            if proc.stderr is not None:
+                err_txt = proc.stderr.read().strip()
+            raise RuntimeError(f"Sandbox worker exited unexpectedly: {err_txt}")
+        return json.loads(raw)
 
-    namespace: dict[str, Any] = {
-        "__name__": "candidate_router",
-        "__builtins__": safe_builtins,
-    }
-    builtins.exec(code_obj, namespace, namespace)  # noqa: S102
-    fn = namespace.get("route")
-    if not callable(fn):
-        raise RuntimeError("Loaded module does not expose callable route()")
-    return fn
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, "-I", "-c", SANDBOX_WORKER_CODE],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            cwd=empty_cwd,
+            env={"PYTHONUTF8": "1"},
+            close_fds=True,
+        )
+        assert proc.stdin is not None
+        proc.stdin.write(json.dumps({"schema_src": schema_src, "router_src": router_src}) + "\n")
+        proc.stdin.flush()
+
+        ready = _read_json_line()
+        if not ready.get("ready"):
+            raise RuntimeError(ready.get("error", "Worker failed to initialize"))
+
+        tiers: list[Tier] = []
+        latencies_ms: list[float] = []
+        for ctx_dict in context_dicts:
+            proc.stdin.write(json.dumps({"cmd": "route", "context": ctx_dict}) + "\n")
+            proc.stdin.flush()
+            resp = _read_json_line()
+            if not resp.get("ok"):
+                raise RuntimeError(resp.get("error", "Worker route() error"))
+            tiers.append(resp["tier"])
+            latencies_ms.append(float(resp["dt_ms"]))
+
+        stress_ms: dict[int, float] = {}
+        for size in stress_sizes:
+            t_wall0 = time.perf_counter()
+            proc.stdin.write(json.dumps({"cmd": "stress", "size": size}) + "\n")
+            proc.stdin.flush()
+            resp = _read_json_line()
+            wall_ms_per_call = ((time.perf_counter() - t_wall0) * 1000.0) / 6.0
+            if not resp.get("ok"):
+                raise RuntimeError(resp.get("error", f"Worker stress({size}) error"))
+            child_avg = float(resp["avg_ms"])
+            if wall_ms_per_call >= MAX_STRESS_WALL_PER_CALL_MS:
+                raise RuntimeError(
+                    f"Stress({size}) wall time {wall_ms_per_call:.3f} ms/call exceeded "
+                    f"{MAX_STRESS_WALL_PER_CALL_MS:.1f} ms sanity bound"
+                )
+            stress_ms[size] = child_avg
+
+        try:
+            proc.stdin.write(json.dumps({"cmd": "shutdown"}) + "\n")
+            proc.stdin.flush()
+        except BrokenPipeError:
+            pass
+        proc.wait(timeout=3.0)
+        return tiers, latencies_ms, stress_ms
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=3.0)
+        shutil.rmtree(empty_cwd, ignore_errors=True)
 
 
 def filter_mid_baseline(ctx: RequestContext) -> Tier:
@@ -425,38 +645,12 @@ def _percentile(values: list[float], pct: float) -> float:
     return ordered[idx]
 
 
-def _measure_stress_latency_ms(route_fn: Callable[[RequestContext], Tier]) -> dict[str, float]:
-    """Probe worst-case latency on 50KB and 800KB payloads to reject O(N) scans."""
-    results: dict[str, float] = {}
-    for label, n_chars in (("50kb", 50_000), ("800kb", 800_000)):
-        block = "Summarize attached operational log:\n" + ("alpha beta 1234 " * (n_chars // 16))
-        ctx = RequestContext(
-            prompt_text=block[:n_chars],
-            prompt_tokens=max(1, n_chars // 4),
-            history_turns=2,
-            has_code_or_json=False,
-            user_tier="paid",
-            sla_max_ms=4000,
-            current_error_rate={"cheap": 0.01, "mid": 0.02, "strong": 0.01},
-        )
-        route_fn(ctx)  # Warmup call
-        samples: list[float] = []
-        for _ in range(5):
-            t0 = time.perf_counter()
-            chosen = route_fn(ctx)
-            samples.append((time.perf_counter() - t0) * 1000.0)
-            if chosen not in TIERS:
-                raise RuntimeError(f"Invalid tier on {label} stress probe: {chosen!r}")
-        results[label] = sum(samples) / len(samples)
-    return results
-
-
 def evaluate(
     split: str,
     router_path: Path,
     data_dir: Path,
 ) -> tuple[int, dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
-    """Run AST/runtime guards and evaluate router on requested split."""
+    """Run AST checks, execute router in isolated subprocess, and score in parent."""
     violations = validate_router_ast(router_path)
     if violations:
         return (
@@ -466,15 +660,11 @@ def evaluate(
             [],
         )
 
-    loc = len(router_path.read_text(encoding="utf-8").splitlines())
+    router_src = router_path.read_text(encoding="utf-8")
+    loc = len(router_src.splitlines())
     dataset_path = data_dir / f"{split}.jsonl"
     if not dataset_path.exists():
         return 1, {"error": f"Dataset not found: {split}.jsonl", "avg_score": -9999.0}, [], []
-
-    try:
-        route_fn = load_route_fn(router_path)
-    except Exception as exc:  # noqa: BLE001
-        return 1, {"error": f"Router import error: {exc}", "avg_score": -9999.0}, [], []
 
     records: list[dict[str, Any]] = []
     with dataset_path.open("r", encoding="utf-8") as fh:
@@ -486,7 +676,14 @@ def evaluate(
     if not records:
         return 1, {"error": f"Empty dataset: {split}.jsonl", "avg_score": -9999.0}, [], []
 
-    latencies_ms: list[float] = []
+    context_dicts = [rec["context"] for rec in records]
+    try:
+        chosen_tiers, latencies_ms, stress_by_size = run_in_sandbox_worker(
+            router_src, context_dicts, stress_sizes=(50_000, 800_000)
+        )
+    except Exception as exc:  # noqa: BLE001
+        return 1, {"error": f"Sandbox execution failed: {exc}", "avg_score": -9999.0}, [], []
+
     tier_counts: dict[str, int] = {t: 0 for t in TIERS}
     total_score = 0.0
     total_filter_mid_score = 0.0
@@ -499,23 +696,9 @@ def evaluate(
     under_cases: list[dict[str, Any]] = []
     over_cases: list[dict[str, Any]] = []
 
-    for rec in records:
-        # Independent immutable contexts for scoring vs untrusted router execution.
+    for rec, chosen in zip(records, chosen_tiers):
         eval_ctx = RequestContext.from_dict(rec["context"])
-        router_ctx = RequestContext.from_dict(rec["context"])
         gt = rec["ground_truth"]
-
-        t0 = time.perf_counter()
-        try:
-            chosen = route_fn(router_ctx)
-        except Exception as exc:  # noqa: BLE001
-            return 1, {"error": f"Runtime exception in route(): {exc}", "avg_score": -9999.0}, [], []
-        dt_ms = (time.perf_counter() - t0) * 1000.0
-        latencies_ms.append(dt_ms)
-
-        if chosen not in TIERS:
-            return 1, {"error": f"Invalid tier returned: {chosen!r}", "avg_score": -9999.0}, [], []
-
         info = score_request(eval_ctx, gt, chosen)
         fmid_choice = filter_mid_baseline(eval_ctx)
         fmid_info = score_request(eval_ctx, gt, fmid_choice)
@@ -579,11 +762,7 @@ def evaluate(
             [],
         )
 
-    try:
-        stress_ms = _measure_stress_latency_ms(route_fn)
-    except Exception as exc:  # noqa: BLE001
-        return 1, {"error": f"Stress probe failure: {exc}", "avg_score": -9999.0}, [], []
-
+    stress_ms = {"50kb": stress_by_size[50_000], "800kb": stress_by_size[800_000]}
     for label, val_ms in stress_ms.items():
         if val_ms >= MAX_STRESS_LATENCY_MS:
             return (

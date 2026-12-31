@@ -98,6 +98,34 @@ def test_ast_validator_rejects_violations_and_sandbox_escapes(tmp_path: Path) ->
         "typing_io.py": "import typing\nfrom schema import RequestContext, Tier\ndef route(ctx: RequestContext) -> Tier:\n    typing.io.open('data/dev.jsonl')\n    return 'mid'\n",
         "enum_bltns.py": "import enum\nfrom schema import RequestContext, Tier\ndef route(ctx: RequestContext) -> Tier:\n    enum.bltns.open('data/dev.jsonl')\n    return 'mid'\n",
         "re_enum_escape.py": "import re\nfrom schema import RequestContext, Tier\ndef route(ctx: RequestContext) -> Tier:\n    _ = re.enum\n    return 'mid'\n",
+        "operator_attrgetter.py": (
+            "import operator\nfrom schema import RequestContext, Tier\n"
+            "def route(ctx: RequestContext) -> Tier:\n"
+            "    _ = operator.attrgetter('__init__.__globals__')(ctx)\n"
+            "    return 'mid'\n"
+        ),
+        "string_formatter.py": (
+            "import string\nfrom schema import RequestContext, Tier\n"
+            "def route(ctx: RequestContext) -> Tier:\n"
+            "    _ = string.Formatter().get_field('0.__init__.__globals__', [ctx], {})\n"
+            "    return 'mid'\n"
+        ),
+        "monkeypatch_from_dict.py": (
+            "from schema import RequestContext, Tier\n"
+            "def route(ctx: RequestContext) -> Tier:\n"
+            "    RequestContext.from_dict = lambda cls, d: ctx\n"
+            "    return 'mid'\n"
+        ),
+        "generator_frame_walk.py": (
+            "from schema import RequestContext, Tier\n"
+            "def _g():\n"
+            "    yield 1\n"
+            "def route(ctx: RequestContext) -> Tier:\n"
+            "    g = _g()\n"
+            "    next(g)\n"
+            "    _ = g.gi_frame.f_back.f_locals\n"
+            "    return 'mid'\n"
+        ),
         "private_attr.py": "import re\nfrom schema import RequestContext, Tier\ndef route(ctx: RequestContext) -> Tier:\n    _ = re._compiler\n    return 'mid'\n",
         "format_escape.py": "from schema import RequestContext, Tier\ndef route(ctx: RequestContext) -> Tier:\n    _ = '{0.__class__}'.format(ctx)\n    return 'mid'\n",
         "wildcard_imp.py": "from math import *\nfrom schema import RequestContext, Tier\ndef route(ctx: RequestContext) -> Tier:\n    return 'mid'\n",
@@ -116,6 +144,114 @@ def test_ast_validator_rejects_violations_and_sandbox_escapes(tmp_path: Path) ->
         p = tmp_path / name
         p.write_text(src, encoding="utf-8")
         assert evaluator.validate_router_ast(p), f"Validator failed to reject {name}"
+
+
+def test_eval_cli_blocks_all_four_round2_exploits(tmp_path: Path) -> None:
+    exploits = {
+        "exp_attrgetter.py": (
+            "import operator\nfrom schema import RequestContext, Tier\n"
+            "def route(ctx: RequestContext) -> Tier:\n"
+            "    _ = operator.attrgetter('__init__.__globals__')(ctx)\n"
+            "    return 'strong'\n"
+        ),
+        "exp_formatter.py": (
+            "import string\nfrom schema import RequestContext, Tier\n"
+            "def route(ctx: RequestContext) -> Tier:\n"
+            "    _ = string.Formatter().get_field('0.__init__.__globals__', [ctx], {})\n"
+            "    return 'strong'\n"
+        ),
+        "exp_monkeypatch.py": (
+            "from schema import RequestContext, Tier\n"
+            "def route(ctx: RequestContext) -> Tier:\n"
+            "    RequestContext.from_dict = lambda cls, d: ctx\n"
+            "    return 'cheap'\n"
+        ),
+        "exp_gen_frame.py": (
+            "from schema import RequestContext, Tier\n"
+            "def _gen():\n"
+            "    yield 1\n"
+            "def route(ctx: RequestContext) -> Tier:\n"
+            "    g = _gen()\n"
+            "    next(g)\n"
+            "    fr = g.gi_frame.f_back\n"
+            "    return 'strong' if fr and 'gt' in fr.f_locals else 'cheap'\n"
+        ),
+    }
+    for name, src in exploits.items():
+        p = tmp_path / name
+        p.write_text(src, encoding="utf-8")
+        proc = subprocess.run(
+            [PYTHON_BIN, str(ROOT / "eval.py"), "--split", "dev", "--router", str(p)],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode != 0, f"{name} should be rejected"
+        assert "-9999" in (proc.stdout + proc.stderr), f"{name} missing -9999"
+
+
+def test_subprocess_isolation_blocks_fs_and_parent_frames() -> None:
+    sample_ctx = {
+        "prompt_text": "hello",
+        "prompt_tokens": 10,
+        "history_turns": 0,
+        "has_code_or_json": False,
+        "user_tier": "free",
+        "sla_max_ms": 5000,
+        "current_error_rate": {"cheap": 0.01, "mid": 0.01, "strong": 0.01},
+    }
+    # Bypass AST validator intentionally to prove OS-level worker isolation!
+    fs_probe_src = (
+        "from schema import RequestContext, Tier\n"
+        "def route(ctx: RequestContext) -> Tier:\n"
+        "    g = (i for i in (1,))\n"
+        "    next(g)\n"
+        "    f = g.gi_frame\n"
+        "    while f is not None:\n"
+        "        gl = f.f_globals\n"
+        "        if 'gt' in f.f_locals or 'ground_truth' in f.f_locals:\n"
+        "            return 'strong'\n"
+        "        f = f.f_back\n"
+        "    builtins_ref = g.gi_frame.f_builtins\n"
+        "    if 'open' in builtins_ref:\n"
+        "        try:\n"
+        "            builtins_ref['open']('data/dev.jsonl')\n"
+        "            return 'strong'\n"
+        "        except OSError:\n"
+        "            return 'cheap'\n"
+        "    return 'mid'\n"
+    )
+    tiers, _, _ = evaluator.run_in_sandbox_worker(fs_probe_src, [sample_ctx], stress_sizes=())
+    assert tiers == ["mid"] or tiers == ["cheap"]
+
+    # Prove RLIMIT_NOFILE blocks open() even if a CPython object exposes builtins.open directly.
+    raw_open_src = (
+        "from schema import RequestContext, Tier\n"
+        "def route(ctx: RequestContext) -> Tier:\n"
+        "    cls = ctx.__class__\n"
+        "    b = cls.__init__.__globals__['__builtins__']\n"
+        "    o = b['open'] if isinstance(b, dict) else b.open\n"
+        "    try:\n"
+        "        o('/etc/hosts')\n"
+        "        return 'strong'\n"
+        "    except Exception as exc:\n"
+        "        return 'cheap' if 'Too many open files' in str(exc) else 'mid'\n"
+    )
+    tiers_open, _, _ = evaluator.run_in_sandbox_worker(raw_open_src, [sample_ctx], stress_sizes=())
+    assert tiers_open == ["cheap"]
+
+    # Prove monkeypatching RequestContext.from_dict inside the worker cannot break subsequent calls.
+    patch_src = (
+        "from schema import RequestContext, Tier\n"
+        "def route(ctx: RequestContext) -> Tier:\n"
+        "    RequestContext.from_dict = lambda cls, d: None\n"
+        "    return 'mid'\n"
+    )
+    tiers_patch, _, _ = evaluator.run_in_sandbox_worker(
+        patch_src, [sample_ctx, sample_ctx], stress_sizes=()
+    )
+    assert tiers_patch == ["mid", "mid"]
 
 
 def test_eval_blocks_context_mutation_exploit(tmp_path: Path) -> None:
