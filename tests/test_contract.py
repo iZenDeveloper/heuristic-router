@@ -254,6 +254,42 @@ def test_subprocess_isolation_blocks_fs_and_parent_frames() -> None:
     assert tiers_patch == ["mid", "mid"]
 
 
+def test_sandbox_timeout_kills_infinite_loop(tmp_path: Path) -> None:
+    hang_src = (
+        "from schema import RequestContext, Tier\n"
+        "def route(ctx: RequestContext) -> Tier:\n"
+        "    while True:\n"
+        "        pass\n"
+    )
+    sample_ctx = {
+        "prompt_text": "hi",
+        "prompt_tokens": 5,
+        "history_turns": 0,
+        "has_code_or_json": False,
+        "user_tier": "free",
+        "sla_max_ms": 5000,
+        "current_error_rate": {"cheap": 0.01, "mid": 0.01, "strong": 0.01},
+    }
+    t0 = time.monotonic()
+    with pytest.raises(TimeoutError):
+        evaluator.run_in_sandbox_worker(hang_src, [sample_ctx], stress_sizes=(), timeout_s=1.0)
+    assert time.monotonic() - t0 < 3.0
+
+    hang_file = tmp_path / "hang_router.py"
+    hang_file.write_text(hang_src, encoding="utf-8")
+    t1 = time.monotonic()
+    proc = subprocess.run(
+        [PYTHON_BIN, str(ROOT / "eval.py"), "--split", "dev", "--router", str(hang_file), "--timeout", "1.5"],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert time.monotonic() - t1 < 5.0
+    assert proc.returncode != 0
+    assert "-9999" in (proc.stdout + proc.stderr)
+
+
 def test_eval_blocks_context_mutation_exploit(tmp_path: Path) -> None:
     exploit = tmp_path / "mutate_err.py"
     exploit.write_text(

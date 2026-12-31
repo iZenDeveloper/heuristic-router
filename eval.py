@@ -24,6 +24,8 @@ import argparse
 import ast
 import json
 import math
+import os
+import select
 import shutil
 import subprocess
 import sys
@@ -489,24 +491,50 @@ def run_in_sandbox_worker(
 ) -> tuple[list[Tier], list[float], dict[int, float]]:
     """Run router_src in an isolated child process with RLIMIT_NOFILE=(0,0).
 
+    Uses unbuffered binary pipes and select.select() so a hung router
+    (e.g. `while True: pass`) always hits TimeoutError and is killed.
     Never passes ground_truth or filesystem paths to the child process.
     """
     schema_src = (ROOT / "schema.py").read_text(encoding="utf-8")
     empty_cwd = tempfile.mkdtemp(prefix="router_sbx_")
-    proc: subprocess.Popen[str] | None = None
+    proc: subprocess.Popen[bytes] | None = None
     deadline = time.monotonic() + timeout_s
+    read_buf = bytearray()
+
+    def _send_json_line(payload: dict[str, Any]) -> None:
+        assert proc is not None and proc.stdin is not None
+        raw = (json.dumps(payload) + "\n").encode("utf-8")
+        proc.stdin.write(raw)
+        proc.stdin.flush()
 
     def _read_json_line() -> dict[str, Any]:
         assert proc is not None and proc.stdout is not None
-        if time.monotonic() > deadline:
-            raise TimeoutError(f"Sandbox worker exceeded {timeout_s:.1f}s timeout")
-        raw = proc.stdout.readline()
-        if not raw:
-            err_txt = ""
-            if proc.stderr is not None:
-                err_txt = proc.stderr.read().strip()
-            raise RuntimeError(f"Sandbox worker exited unexpectedly: {err_txt}")
-        return json.loads(raw)
+        fd = proc.stdout.fileno()
+        while True:
+            nl_idx = read_buf.find(b"\n")
+            if nl_idx != -1:
+                line_bytes = bytes(read_buf[:nl_idx])
+                del read_buf[: nl_idx + 1]
+                return json.loads(line_bytes.decode("utf-8"))
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"Sandbox worker exceeded {timeout_s:.1f}s timeout")
+
+            ready_fds, _, _ = select.select([fd], [], [], remaining)
+            if not ready_fds:
+                raise TimeoutError(f"Sandbox worker exceeded {timeout_s:.1f}s timeout")
+
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                err_txt = ""
+                if proc.stderr is not None:
+                    err_fd = proc.stderr.fileno()
+                    err_ready, _, _ = select.select([err_fd], [], [], 0.2)
+                    if err_ready:
+                        err_txt = os.read(err_fd, 8192).decode("utf-8", errors="replace").strip()
+                raise RuntimeError(f"Sandbox worker exited unexpectedly: {err_txt}")
+            read_buf.extend(chunk)
 
     try:
         proc = subprocess.Popen(
@@ -514,14 +542,12 @@ def run_in_sandbox_worker(
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
+            bufsize=0,
             cwd=empty_cwd,
             env={"PYTHONUTF8": "1"},
             close_fds=True,
         )
-        assert proc.stdin is not None
-        proc.stdin.write(json.dumps({"schema_src": schema_src, "router_src": router_src}) + "\n")
-        proc.stdin.flush()
+        _send_json_line({"schema_src": schema_src, "router_src": router_src})
 
         ready = _read_json_line()
         if not ready.get("ready"):
@@ -530,8 +556,7 @@ def run_in_sandbox_worker(
         tiers: list[Tier] = []
         latencies_ms: list[float] = []
         for ctx_dict in context_dicts:
-            proc.stdin.write(json.dumps({"cmd": "route", "context": ctx_dict}) + "\n")
-            proc.stdin.flush()
+            _send_json_line({"cmd": "route", "context": ctx_dict})
             resp = _read_json_line()
             if not resp.get("ok"):
                 raise RuntimeError(resp.get("error", "Worker route() error"))
@@ -541,8 +566,7 @@ def run_in_sandbox_worker(
         stress_ms: dict[int, float] = {}
         for size in stress_sizes:
             t_wall0 = time.perf_counter()
-            proc.stdin.write(json.dumps({"cmd": "stress", "size": size}) + "\n")
-            proc.stdin.flush()
+            _send_json_line({"cmd": "stress", "size": size})
             resp = _read_json_line()
             wall_ms_per_call = ((time.perf_counter() - t_wall0) * 1000.0) / 6.0
             if not resp.get("ok"):
@@ -556,8 +580,7 @@ def run_in_sandbox_worker(
             stress_ms[size] = child_avg
 
         try:
-            proc.stdin.write(json.dumps({"cmd": "shutdown"}) + "\n")
-            proc.stdin.flush()
+            _send_json_line({"cmd": "shutdown"})
         except BrokenPipeError:
             pass
         proc.wait(timeout=3.0)
@@ -707,6 +730,7 @@ def evaluate(
     split: str,
     router_path: Path,
     data_dir: Path,
+    timeout_s: float = SANDBOX_TIMEOUT_S,
 ) -> tuple[int, dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
     """Run AST checks, execute router in isolated subprocess, and score in parent."""
     violations = validate_router_ast(router_path)
@@ -737,7 +761,7 @@ def evaluate(
     context_dicts = [rec["context"] for rec in records]
     try:
         chosen_tiers, latencies_ms, stress_by_size = run_in_sandbox_worker(
-            router_src, context_dicts, stress_sizes=(50_000, 800_000)
+            router_src, context_dicts, stress_sizes=(50_000, 800_000), timeout_s=timeout_s
         )
     except Exception as exc:  # noqa: BLE001
         return 1, {"error": f"Sandbox execution failed: {exc}", "avg_score": -9999.0}, [], []
@@ -937,6 +961,7 @@ def main() -> None:
     parser.add_argument("--split", choices=("dev", "val", "holdout"), required=True)
     parser.add_argument("--router", default="router.py")
     parser.add_argument("--data-dir", default=str(ROOT / "data"))
+    parser.add_argument("--timeout", type=float, default=SANDBOX_TIMEOUT_S, help="Sandbox worker timeout (s)")
     parser.add_argument("--json", action="store_true", help="Output aggregate metrics as JSON")
     args = parser.parse_args()
 
@@ -947,7 +972,9 @@ def main() -> None:
     if not data_dir.is_absolute():
         data_dir = (Path.cwd() / data_dir).resolve()
 
-    code, summary, under_top5, over_top5 = evaluate(args.split, router_path, data_dir)
+    code, summary, under_top5, over_top5 = evaluate(
+        args.split, router_path, data_dir, timeout_s=args.timeout
+    )
 
     if code != 0:
         if args.json:
