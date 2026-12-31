@@ -17,29 +17,31 @@ heuristic-router/
 ├── pyproject.toml              # Python >= 3.10 metadata (zero runtime dependencies)
 ├── .github/workflows/ci.yml    # GitHub Actions CI (Python 3.10 / 3.11 / 3.12)
 ├── tests/
-│   ├── test_contract.py        # Contract, sandbox exploits, timeout, ack, doc-split & O(1) tests
-│   ├── test_invariants.py      # Intentional user_tier invariance tests
-│   └── test_readme_sync.py     # Verifies README tables & candidate diffs match runs/history.json
+│   ├── test_contract.py          # Contract, sandbox exploits, timeout, ack, doc-split & O(1) tests
+│   ├── test_invariants.py        # Intentional user_tier invariance tests
+│   ├── test_layout_invariance.py # Round-4 multi-paragraph & 4-layout invariance tests (dev/val)
+│   └── test_readme_sync.py       # Verifies README tables & candidate diffs match runs/history.json
 ├── data/
-│   ├── dev.jsonl               # 500 records (full Top-5 error diagnostics allowed)
-│   ├── val.jsonl               # 300 records (aggregate metrics only)
-│   └── holdout.jsonl           # 200 records (fresh unseen domains, physically isolated in Phase 2)
+│   ├── dev.jsonl                 # 500 records (full Top-5 error diagnostics allowed)
+│   ├── val.jsonl                 # 300 records (aggregate metrics only)
+│   └── holdout.jsonl             # 200 records (fresh unseen domains, physically isolated in Phase 2)
 └── runs/
-    └── history.json            # Full metrics, dev-val gaps, candidate diffs & blind holdout result
+    └── history.json              # Full metrics, dev-val gaps, candidate diffs & holdout runs
 ```
 
-## Security & Robustness Architecture (Rounds 1–3 Review Hardening)
+## Security & Robustness Architecture (Rounds 1–4 Review Hardening)
 
 1. **OS-Level Subprocess Sandbox with Real `select()` Timeout**:
    - `router.py` runs inside a dedicated `python -I` child process in an empty temporary cwd with `resource.setrlimit(RLIMIT_NOFILE, (0, 0))` (and best-effort `RLIMIT_NPROC=(0, 0)`) applied *before* compiling or executing router code. Only `RequestContext` dicts cross unbuffered binary stdin/stdout pipes; the worker never sees `ground_truth`, `eval.py`, or any `data/` path.
    - Pipe reads use `select.select()` + `os.read()` with a monotonic deadline (`--timeout`, default `15.0s`), immediately killing hung routers (e.g. `while True: pass`).
    - Defense-in-depth AST allowlist bans `operator`, `string`, `re.compile`, frame/generator attributes (`gi_frame`, `cr_frame`, `ag_frame`, `tb_frame`, `f_back`, `f_globals`, `f_locals`, `f_builtins`, `from_dict`), all attribute assignments/deletions, private attrs, and `.format()`.
 2. **Inverted Allowlist-Residual `is_ack` (No Verb Denylist)**:
-   - `_is_pure_ack()` strips only explicit gratitude/closing phrases and politeness particles plus whitespace/punctuation; if **any** residual token remains, the message is **not** an acknowledgement and cannot shortcut to `cheap`.
+   - `_is_pure_ack()` runs against the full normalized prompt (`len(raw) <= 220`) and strips only explicit gratitude/closing phrases and politeness particles plus whitespace/punctuation; if **any** residual token remains, the message is **not** an acknowledgement and cannot shortcut to `cheap`.
    - Short high-turn messages with real tasks (`medium_high_turn_short`, `hard_high_turn_short`) are explicitly modeled in `data_gen.py` (`seed=20270101`).
-3. **Instruction-Only Scanning & Multi-Signal Short-Prompt Rule**:
-   - Slices `raw[:2400]` in `O(1)`, splits on `"\n\n"`, and scans **only** the leading instruction paragraph (`<= 900` chars) so hard-sounding phrases inside pasted documents (`easy_doc_with_hard_terms`) never trigger `strong`.
-   - Short prompts (`tok < 60` or `< 25` instruction words) require `>= 2` distinct hard signals before escalating to `strong`; simple outer wrappers (`grammar`/`spelling`/`proofread`, `translate`, `là gì`/`what does ... mean`) suppress payload escalation; overly generic words (`kiến trúc`, `architecture`, `concurrent`, `thẩm định`) are prohibited from regex cues.
+3. **Layout-Invariant Instruction Extraction & Multi-Signal Short-Prompt Rule**:
+   - Slices a bounded `O(1)` head+tail window (`raw[:2000] + "\n\n" + raw[-1200:]` when `len(raw) > 3200`), splits paragraphs on blank lines (`\r?\n[ \t]*\r?\n`) and on single newlines after `:`, `.`, or `?` (`(?<=[:.?])\r?\n`), then inspects the first 4 paragraphs and trailing paragraph (<= 600 chars each; prioritizing the trailing/later paragraphs if paragraph 0 is > 600 chars) to select the actual instruction instead of greeting lines or pasted documents (`easy_doc_with_hard_terms`).
+   - Short prompts (`tok < 60`) require `>= 2` distinct hard signals before escalating to `strong`; simple outer wrappers (`grammar`/`spelling`/`proofread`, `translate`, `là gì`/`what does ... mean`) suppress payload escalation *unless* `n_hard >= 2` and `tok >= 60`; overly generic words (`kiến trúc`, `architecture`, `concurrent`, `thẩm định`) are prohibited from regex cues.
+   - `tests/test_layout_invariance.py` verifies `original`, `greeting_prefix`, `doc_before_inst`, and `single_newline` variants stay within `0.01` of original score on both `dev` and `val`.
 4. **Strong Reference Baselines & Unconstrained Tier Distribution**:
    - `eval.py` compares against both `Filter-Mid Baseline` (outage + fixed SLA filter) and strong **`Structure-Only Baseline` (`r1_cand_c` 7-feature L2-regularized logistic EU, zero keywords, zero `user_tier`)**, reporting paired 95% CIs, cost deltas, and unconstrained tier distribution (requests where all 3 tiers meet SLA and `error_rate <= 0.1`).
 5. **Intentional `user_tier` Invariance**:
@@ -71,17 +73,17 @@ score_i   = 1.0 * quality(chosen) - 0.3 * norm_cost - penalty
 | Round 2 (kept `r1_cand_c`, Structure-Only) | `val` | `0.5447` | `0.4789` | +0.0658 `[+0.0181, +0.1136]` | +220.91% (3.21x) | `0.5389` | +0.0058 `[+0.0001, +0.0115]` (-0.72%) | `73.67%` | `38.75%` | `0.5/38.6/60.9% (n=202)` | `3 (1.00%)` | `0 (0.00%)` | `65` | `0.0139 / 0.0058 ms` |
 | Round 3 (`r3_cand_c`, Bilingual EU) | `dev` | `0.6303` | `0.5310` | +0.0993 `[+0.0686, +0.1299]` | +124.71% (2.25x) | `0.6128` | +0.0174 `[-0.0090, +0.0438]` (-26.46%) | `75.00%` | `55.76%` | `11.1/59.6/29.4% (n=344)` | `3 (0.60%)` | `0 (0.00%)` | `129` | `0.1427 / 0.3703 ms` |
 | Round 3 (`r3_cand_c`, Bilingual EU) | `val` | `0.5552` | `0.4789` | +0.0763 `[+0.0334, +0.1192]` | +148.19% (2.48x) | `0.5389` | +0.0163 `[-0.0240, +0.0566]` (-23.22%) | `69.67%` | `52.63%` | `8.9/57.9/33.2% (n=202)` | `4 (1.33%)` | `0 (0.00%)` | `129` | `0.1641 / 0.3867 ms` |
-| **Audited Final (`r3_cand_c_decontaminated`)** | `dev` | `0.6303` | `0.5310` | +0.0993 `[+0.0686, +0.1299]` | +124.71% (2.25x) | `0.6128` | +0.0174 `[-0.0090, +0.0438]` (-26.46%) | `75.00%` | `55.76%` | `11.1/59.6/29.4% (n=344)` | `3 (0.60%)` | `0 (0.00%)` | `129` | `0.1368 / 0.3669 ms` |
-| **Audited Final (`r3_cand_c_decontaminated`)** | `val` | `0.5552` | `0.4789` | +0.0763 `[+0.0334, +0.1192]` | +148.19% (2.48x) | `0.5389` | +0.0163 `[-0.0240, +0.0566]` (-23.22%) | `69.67%` | `52.63%` | `8.9/57.9/33.2% (n=202)` | `4 (1.33%)` | `0 (0.00%)` | `129` | `0.1816 / 0.3913 ms` |
-| **Blind Holdout (single final run)** | `holdout` | `0.6322` | `0.5410` | +0.0912 `[+0.0412, +0.1412]` | +115.01% (2.15x) | `0.5846` | +0.0477 `[+0.0054, +0.0899]` (-31.63%) | `74.50%` | `58.04%` | `10.8/65.9/23.3% (n=129)` | `1 (0.50%)` | `0 (0.00%)` | `129` | `0.1567 / 0.3857 ms` |
+| **Audited Final (`r3_cand_c_layout_hardened`)** | `dev` | `0.6303` | `0.5310` | +0.0993 `[+0.0686, +0.1299]` | +124.71% (2.25x) | `0.6128` | +0.0174 `[-0.0090, +0.0438]` (-26.46%) | `75.00%` | `55.76%` | `11.1/59.6/29.4% (n=344)` | `3 (0.60%)` | `0 (0.00%)` | `146` | `0.2267 / 0.1027 ms` |
+| **Audited Final (`r3_cand_c_layout_hardened`)** | `val` | `0.5552` | `0.4789` | +0.0763 `[+0.0334, +0.1192]` | +148.19% (2.48x) | `0.5389` | +0.0163 `[-0.0240, +0.0566]` (-23.22%) | `69.67%` | `52.63%` | `8.9/57.9/33.2% (n=202)` | `4 (1.33%)` | `0 (0.00%)` | `146` | `0.2769 / 0.1250 ms` |
+| **Blind Holdout (run #2 on same v4 split)** | `holdout` | `0.6322` | `0.5410` | +0.0912 `[+0.0412, +0.1412]` | +115.01% (2.15x) | `0.5846` | +0.0477 `[+0.0054, +0.0899]` (-31.63%) | `74.50%` | `58.04%` | `10.8/65.9/23.3% (n=129)` | `1 (0.50%)` | `0 (0.00%)` | `146` | `0.3187 / 0.1298 ms` |
 
-### Blind Holdout Baseline Decomposition (`data/holdout.jsonl`, single run)
+### Holdout Baseline Decomposition (`data/holdout.jsonl`, run #2 on same v4 split)
 
 | Router / Baseline | Avg Score | Final Router Gain Over Row (95% CI) | Final Router Cost Δ Over Row | Notes |
 | :--- | :---: | :---: | :---: | :--- |
 | `Filter-Mid Baseline` | `0.5410` | `+0.0912` `[+0.0412, +0.1412]` | `+115.01% (2.15x)` | Outage (`<=0.1`) + fixed SLA filter |
 | `Structure-Only Baseline` (`r1_cand_c`) | `0.5846` | `+0.0477` `[+0.0054, +0.0899]` | `-31.63%` | Metadata-only EU (no keywords, no `user_tier`) |
-| **Final `router.py` (`129` LOC)** | **`0.6322`** | — | — | `pass=74.50%`, `tier=21.5/57.5/21.0%`, `unconstrained=10.8/65.9/23.3%` (`n=129/200`), `err=0`, `sla=1` |
+| **Final `router.py` (`146` LOC)** | **`0.6322`** | — | — | `pass=74.50%`, `tier=21.5/57.5/21.0%`, `unconstrained=10.8/65.9/23.3%` (`n=129/200`), `err=0`, `sla=1` |
 
 ### Key Takeaway (auto-generated from `runs/history.json`)
 
@@ -89,6 +91,7 @@ score_i   = 1.0 * quality(chosen) - 0.3 * norm_cost - penalty
 - **vs strong `Structure-Only Baseline` (`r1_cand_c` in `eval.py`)**: `dev` `+0.0174` (`[-0.0090, +0.0438]`, cost `-26.46%`), `val` `+0.0163` (`[-0.0240, +0.0566]`, cost `-23.22%`), `holdout` **`+0.0477`** (`[+0.0054, +0.0899]`, cost **`-31.63%`**).
 - **vs v4 Round 1 keyword-free winner (`r1_cand_c`, fitted on v4 `dev`)**: `dev` `+0.0229` (`0.6074 -> 0.6303`), `val` `+0.0105` (`0.5447 -> 0.5552`).
 - **Unconstrained routing share (no SLA/outage penalty)**: `cheap/mid/strong` = `11.1/59.6/29.4%` (`dev`, `n=344/500`), `8.9/57.9/33.2%` (`val`, `n=202/300`), `10.8/65.9/23.3%` (`holdout`, `n=129/200`).
+- **Holdout re-run transparency**: run #1 (commit `b8c1fcd`, `129` LOC) scored `0.6322`; run #2 (same v4 `seed=20270101` split, `146` LOC, post-Round-4 layout fix) scored `0.6322`.
 
 *Generated automatically by `python scripts/render_readme_table.py --write` from `runs/history.json`; verified in CI via `--check` and `scripts/verify_history_eval.py`.*
 <!-- END:RESULTS_TABLE -->

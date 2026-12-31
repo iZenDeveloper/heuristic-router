@@ -88,21 +88,38 @@ def _is_pure_ack(text: str) -> bool:
     return re.sub(_PUNCT_WS, "", re.sub(_ACK_STRIP, " ", text)) == ""
 
 
+def _extract_inst(clipped: str) -> tuple[str, bool]:
+    paras = [p.strip() for p in re.split(r"\r?\n[ \t]*\r?\n|(?<=[:.?])\r?\n", clipped) if p.strip()]
+    if not paras:
+        return "", False
+    cands = ([paras[-1]] + paras[1:4]) if len(paras[0]) > 600 else (paras[:4] + ([paras[-1]] if len(paras) > 4 else []))
+    seen: set[str] = set()
+    for p in cands:
+        if len(p) <= 600 and p not in seen:
+            seen.add(p)
+            norm = unicodedata.normalize("NFC", p).lower()
+            if re.search(_WRAP_PAT, norm) or re.search(_EASY_PAT, norm) or re.search(_MED_PAT, norm) or any(re.search(pat, norm) for pat in _HARD_PATS):
+                return norm, len(paras) > 1
+    fb = paras[-1] if (len(paras[0]) > 600 and len(paras[-1]) <= 600) else paras[0]
+    return unicodedata.normalize("NFC", fb[:600]).lower(), len(paras) > 1
+
+
 def route(ctx: RequestContext) -> Tier:
     """Maximize L2-regularized hybrid logistic expected utility."""
     raw, tok, turns, code = ctx.prompt_text, ctx.prompt_tokens, ctx.history_turns, ctx.has_code_or_json
     sla, rates = ctx.sla_max_ms, ctx.current_error_rate
-    clipped = raw[:2400]
-    has_body = "\n\n" in clipped
-    inst = clipped.split("\n\n", 1)[0][:900]
-    text = unicodedata.normalize("NFC", inst).lower()
-
-    is_ack = not code and tok <= 45 and len(raw) <= 220 and "?" not in text and _is_pure_ack(text)
+    full_nfc = unicodedata.normalize("NFC", raw).lower() if len(raw) <= 220 else ""
+    is_ack = not code and tok <= 45 and len(raw) <= 220 and "?" not in full_nfc and _is_pure_ack(full_nfc)
     if is_ack and rates.get("cheap", 1.0) <= _ERR_LIMIT and sla >= 100:
         return "cheap"
+
+    clipped = raw if len(raw) <= 3200 else raw[:2000] + "\n\n" + raw[-1200:]
+    text, has_body = _extract_inst(clipped)
     is_wrap = tok < 210 and bool(re.search(_WRAP_PAT, text)) and not is_ack
-    is_short = tok < 60 or len(text.split()) < 25
+    is_short = tok < 60
     n_hard = 0 if is_ack else sum(1 for p in _HARD_PATS if re.search(p, text))
+    if n_hard >= 2 and tok >= 60:
+        is_wrap = False
     hard_hit = (not is_wrap) and (n_hard >= 2 if is_short else n_hard >= 1)
     has_easy = bool(re.search(_EASY_PAT, text))
     has_med = bool(re.search(_MED_PAT, text)) and not (is_wrap and not re.search(r"\bemail\b", text))

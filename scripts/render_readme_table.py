@@ -106,11 +106,22 @@ def render_block(history: dict[str, Any]) -> str:
 
     h = history.get("holdout")
     if h:
-        lines.append(_fmt_row("**Blind Holdout (single final run)**", "holdout", h, h["loc"]))
+        run_num = int(h.get("run_number", 1))
+        h_label = (
+            f"**Blind Holdout (run #{run_num} on same v4 split)**"
+            if run_num > 1
+            else "**Blind Holdout (single final run)**"
+        )
+        decomp_title = (
+            f"### Holdout Baseline Decomposition (`data/holdout.jsonl`, run #{run_num} on same v4 split)"
+            if run_num > 1
+            else "### Blind Holdout Baseline Decomposition (`data/holdout.jsonl`, single run)"
+        )
+        lines.append(_fmt_row(h_label, "holdout", h, h["loc"]))
         lines.extend(
             [
                 "",
-                "### Blind Holdout Baseline Decomposition (`data/holdout.jsonl`, single run)",
+                decomp_title,
                 "",
                 "| Router / Baseline | Avg Score | Final Router Gain Over Row (95% CI) | Final Router Cost Δ Over Row | Notes |",
                 "| :--- | :---: | :---: | :---: | :--- |",
@@ -135,6 +146,12 @@ def render_block(history: dict[str, Any]) -> str:
                 f"- **Unconstrained routing share (no SLA/outage penalty)**: `cheap/mid/strong` = `{_fmt_dist(d_m['unconstrained_tier_dist'])}` (`dev`, `n={d_m['unconstrained_count']}/{d_m['n_records']}`), `{_fmt_dist(v_m['unconstrained_tier_dist'])}` (`val`, `n={v_m['unconstrained_count']}/{v_m['n_records']}`), `{_fmt_dist(h['unconstrained_tier_dist'])}` (`holdout`, `n={h['unconstrained_count']}/{h['n_records']}`).",
             ]
         )
+        runs = history.get("holdout_runs", [])
+        if len(runs) >= 2:
+            r1, r2 = runs[0], runs[-1]
+            lines.append(
+                f"- **Holdout re-run transparency**: run #{r1['run_number']} (commit `{r1.get('commit', 'n/a')}`, `{r1['loc']}` LOC) scored `{r1['avg_score']:.4f}`; run #{r2['run_number']} (same v4 `seed=20270101` split, `{r2['loc']}` LOC, post-Round-4 layout fix) scored `{r2['avg_score']:.4f}`."
+            )
 
     lines.append("")
     lines.append(

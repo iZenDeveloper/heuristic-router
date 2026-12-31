@@ -1531,7 +1531,7 @@
     "split": "holdout",
     "router": "router.py",
     "n_records": 200,
-    "loc": 129,
+    "loc": 146,
     "avg_score": 0.63225,
     "filter_mid_baseline_score": 0.541031,
     "gain_vs_filter_mid": 0.091219,
@@ -1575,20 +1575,22 @@
     "sla_violations": 1,
     "err_violation_rate": 0.0,
     "err_violations": 0,
-    "avg_latency_ms": 0.12885,
-    "p95_latency_ms": 0.15665,
-    "stress_50kb_ms": 0.39487,
-    "stress_800kb_ms": 0.38573
+    "avg_latency_ms": 0.19153,
+    "p95_latency_ms": 0.31872,
+    "stress_50kb_ms": 0.12195,
+    "stress_800kb_ms": 0.12979,
+    "run_number": 2,
+    "note": "2nd run on same v4 seed=20270101 holdout split after Round-4 layout-invariance fix."
   },
   "final_audited": {
-    "name": "r3_cand_c_decontaminated",
-    "note": "Removed Round-2 test phrases ('losing updates', 't\u00e1ch b\u1ea3ng') from _HARD_PATS; verified 19/19 contract+invariant tests pass.",
-    "loc": 129,
+    "name": "r3_cand_c_layout_hardened",
+    "note": "Round-4 layout-invariance fix: head+tail O(1) slice, split on blank lines and [: .?]\\n, scan first 4 paragraphs + tail, tok<60 short rule, override is_wrap when n_hard>=2 and tok>=60, full-prompt is_ack guard.",
+    "loc": 146,
     "dev": {
       "split": "dev",
       "router": "router.py",
       "n_records": 500,
-      "loc": 129,
+      "loc": 146,
       "avg_score": 0.630262,
       "filter_mid_baseline_score": 0.530975,
       "gain_vs_filter_mid": 0.099288,
@@ -1632,16 +1634,16 @@
       "sla_violations": 3,
       "err_violation_rate": 0.0,
       "err_violations": 0,
-      "avg_latency_ms": 0.09464,
-      "p95_latency_ms": 0.13679,
-      "stress_50kb_ms": 0.37362,
-      "stress_800kb_ms": 0.36694
+      "avg_latency_ms": 0.1327,
+      "p95_latency_ms": 0.22674,
+      "stress_50kb_ms": 0.10964,
+      "stress_800kb_ms": 0.10269
     },
     "val": {
       "split": "val",
       "router": "router.py",
       "n_records": 300,
-      "loc": 129,
+      "loc": 146,
       "avg_score": 0.555187,
       "filter_mid_baseline_score": 0.478885,
       "gain_vs_filter_mid": 0.076302,
@@ -1685,11 +1687,124 @@
       "sla_violations": 4,
       "err_violation_rate": 0.0,
       "err_violations": 0,
-      "avg_latency_ms": 0.12555,
-      "p95_latency_ms": 0.18163,
-      "stress_50kb_ms": 0.39672,
-      "stress_800kb_ms": 0.39128
+      "avg_latency_ms": 0.16879,
+      "p95_latency_ms": 0.27689,
+      "stress_50kb_ms": 0.12255,
+      "stress_800kb_ms": 0.12503
     },
     "dev_val_gap": 0.075075
-  }
+  },
+  "holdout_runs": [
+    {
+      "split": "holdout",
+      "router": "router.py",
+      "n_records": 200,
+      "loc": 129,
+      "avg_score": 0.63225,
+      "filter_mid_baseline_score": 0.541031,
+      "gain_vs_filter_mid": 0.091219,
+      "gain_vs_filter_mid_ci95": [
+        0.041213,
+        0.141224
+      ],
+      "cost_delta_vs_filter_mid_pct": 115.01,
+      "cost_ratio_vs_filter_mid": 2.1501,
+      "structure_only_baseline_score": 0.584594,
+      "gain_vs_structure_only": 0.047656,
+      "gain_vs_structure_only_ci95": [
+        0.00538,
+        0.089932
+      ],
+      "cost_delta_vs_structure_only_pct": -31.63,
+      "quality_pass_rate": 0.745,
+      "cost_savings_pct": 58.04,
+      "tier_dist": {
+        "cheap": 21.5,
+        "mid": 57.5,
+        "strong": 21.0
+      },
+      "tier_counts": {
+        "cheap": 43,
+        "mid": 115,
+        "strong": 42
+      },
+      "unconstrained_count": 129,
+      "unconstrained_tier_counts": {
+        "cheap": 14,
+        "mid": 85,
+        "strong": 30
+      },
+      "unconstrained_tier_dist": {
+        "cheap": 10.85,
+        "mid": 65.89,
+        "strong": 23.26
+      },
+      "sla_violation_rate": 0.005,
+      "sla_violations": 1,
+      "err_violation_rate": 0.0,
+      "err_violations": 0,
+      "avg_latency_ms": 0.12885,
+      "p95_latency_ms": 0.15665,
+      "stress_50kb_ms": 0.39487,
+      "stress_800kb_ms": 0.38573,
+      "run_number": 1,
+      "commit": "b8c1fcd",
+      "note": "1st blind run on v4 seed=20270101 holdout split (pre-Round-4 layout fix)."
+    },
+    {
+      "split": "holdout",
+      "router": "router.py",
+      "n_records": 200,
+      "loc": 146,
+      "avg_score": 0.63225,
+      "filter_mid_baseline_score": 0.541031,
+      "gain_vs_filter_mid": 0.091219,
+      "gain_vs_filter_mid_ci95": [
+        0.041213,
+        0.141224
+      ],
+      "cost_delta_vs_filter_mid_pct": 115.01,
+      "cost_ratio_vs_filter_mid": 2.1501,
+      "structure_only_baseline_score": 0.584594,
+      "gain_vs_structure_only": 0.047656,
+      "gain_vs_structure_only_ci95": [
+        0.00538,
+        0.089932
+      ],
+      "cost_delta_vs_structure_only_pct": -31.63,
+      "quality_pass_rate": 0.745,
+      "cost_savings_pct": 58.04,
+      "tier_dist": {
+        "cheap": 21.5,
+        "mid": 57.5,
+        "strong": 21.0
+      },
+      "tier_counts": {
+        "cheap": 43,
+        "mid": 115,
+        "strong": 42
+      },
+      "unconstrained_count": 129,
+      "unconstrained_tier_counts": {
+        "cheap": 14,
+        "mid": 85,
+        "strong": 30
+      },
+      "unconstrained_tier_dist": {
+        "cheap": 10.85,
+        "mid": 65.89,
+        "strong": 23.26
+      },
+      "sla_violation_rate": 0.005,
+      "sla_violations": 1,
+      "err_violation_rate": 0.0,
+      "err_violations": 0,
+      "avg_latency_ms": 0.19153,
+      "p95_latency_ms": 0.31872,
+      "stress_50kb_ms": 0.12195,
+      "stress_800kb_ms": 0.12979,
+      "run_number": 2,
+      "note": "2nd run on same v4 seed=20270101 holdout split after Round-4 layout-invariance fix."
+    }
+  ]
 }
