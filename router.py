@@ -1,4 +1,12 @@
-"""Round 3 Candidate C: Empirical-Bayes shrinkage + tail-safe log-normal EU."""
+"""Empirical-Bayes shrinkage + tail-safe log-normal EU router (v3).
+
+Design note ([MINOR 6]): `ctx.user_tier` ("free" | "paid") is intentionally
+ignored because the benchmark objective weights quality (1.0) and normalized
+cost (-0.3) identically across user plans. Omitting it prevents plan-tier
+shortcut overfitting and keeps routing consistent for free and paid requests;
+in production with tier-specific budgets, pass `lambda_cost[ctx.user_tier]`
+into the utility term.
+"""
 
 import math
 import re
