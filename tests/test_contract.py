@@ -357,6 +357,19 @@ def test_blocker1_short_high_turn_real_tasks() -> None:
         assert router.route(ack_ctx) == "cheap", f"Pure ack not routed to cheap ({user_tier})"
 
 
+def test_major4_simple_wrappers_not_strong() -> None:
+    healthy = {"cheap": 0.01, "mid": 0.01, "strong": 0.01}
+    cases = [
+        ("Fix grammar: we need proof of address for each customer", 15, 0, False),
+        ("What does 'race condition' mean? Explain like I'm five", 15, 0, False),
+        ("Dịch sang tiếng Anh: 'hợp đồng có điều khoản bồi thường và bất khả kháng'", 30, 0, False),
+    ]
+    for user_tier in ("free", "paid"):
+        for text, tok, turns, code in cases:
+            ctx = RequestContext(text, tok, turns, code, user_tier, 8000, healthy)
+            assert router.route(ctx) != "strong", f"Misrouted wrapper to strong ({user_tier}): {text}"
+
+
 def test_router_latency_and_large_payload_o1() -> None:
     contexts = _load_dev_contexts()
     t0 = time.perf_counter()
