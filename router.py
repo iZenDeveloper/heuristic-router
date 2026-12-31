@@ -38,20 +38,29 @@ _WRAP_RE = (
     r"\blist\s+(?:just\s+|only\s+)?(?:the\s+)?top\s+\d+\b|below\s+is\s+a\s+pasted\b.{0,75}\b(?:memo|notes|article|log)\b)"
 )
 
-_ACK_RE = (
-    r"(?:\b(?:thanks?|thank\s+you|got\s+it|sounds\s+good|all\s+good|understood|noted|"
-    r"perfect|great|looks\s+good|ok(?:ay)?|no\s+further\s+changes)\b|"
-    r"(?:cảm\s+ơn|đã\s+hiểu|rõ\s+rồi|ổn\s+rồi|được\s+rồi|tuyệt\s+vời|giữ\s+nguyên))"
+_ACK_CORE_RE = (
+    r"(?:\b(?:thanks?|thank\s+you|got\s+it|sounds\s+good|all\s+good|all\s+set|looks\s+good|"
+    r"makes\s+sense|all\s+clear|understood|noted|perfect|great|awesome|ok(?:ay|ie|e)?|"
+    r"cheers|appreciate\s+it|no\s+further\s+changes|keep\s+it\s+as\s+is|works\s+for\s+me)\b|"
+    r"(?:cảm\s+ơn|cám\s+ơn|đã\s+hiểu|hiểu\s+rồi|rõ\s+rồi|ổn\s+(?:cả\s+)?rồi|được\s+rồi|tuyệt\s+vời))"
+)
+_ACK_STRIP_RE = (
+    r"(?:\b(?:thank\s+you(?:\s+(?:very|so)\s+much)?|thanks?(?:\s+(?:a\s+lot|so\s+much|again))?|"
+    r"got\s+it|sounds\s+good|all\s+good|all\s+set|looks\s+good|makes\s+sense(?:\s+now)?|all\s+clear|"
+    r"no\s+further\s+changes(?:\s+needed)?|keep\s+it\s+as\s+is|appreciate\s+it|works\s+for\s+me|"
+    r"ok(?:ay|ie|e)?|yep|yup|yes|sure|great|perfect|awesome|nice|cool|understood|noted|clear|cheers)\b|"
+    r"(?:cảm\s+ơn(?:\s+(?:bạn|anh|chị|em|mọi\s+người))?(?:\s+rất)?(?:\s+nhiều)?|"
+    r"cám\s+ơn(?:\s+(?:bạn|anh|chị|em))?(?:\s+nhiều)?|đã\s+hiểu|hiểu\s+rồi|rõ\s+rồi|ổn(?:\s+cả)?\s+rồi|"
+    r"được\s+rồi|tuyệt\s+vời|như\s+vậy(?:\s+là)?\s+(?:rõ|ổn|được)(?:\s+rồi)?|vậy(?:\s+là)?\s+(?:rõ|ổn|được)(?:\s+rồi)?|"
+    r"không\s+cần(?:\s+(?:chỉnh|sửa))?\s+thêm(?:\s+đâu)?|giữ\s+nguyên(?:\s+như\s+vậy)?|"
+    r"(?:bạn|anh|chị|em|mình|nhé|nha|nhỉ|nhá|nhe|ạ|ơi|luôn|nhiều|rất|rồi|đâu|vậy|vâng|dạ)))"
 )
 
-_TASK_RE = (
-    r"(?:\b(?:now|add|update|rewrite|write|make|fix|refactor|split|extract|parse|convert|implement|"
-    r"design|prove|derive|solve|audit|reconcile|analyze|compare|review|draft|send|check|format|"
-    r"paginate|validate|migrate|create|build|remove|log|return|change|modify|handle|support|ensure|"
-    r"guarantee|debug|optimize|investigate|translate|summarize)\b|(?:giờ|bây\s+giờ|thêm|viết|sửa|"
-    r"tách|đổi|tạo|kiểm\s+tra|phân\s+tích|so\s+sánh|chứng\s+minh|thiết\s+kế|gỡ\s+lỗi|tối\s+ưu|"
-    r"chuyển|làm|xử\s+lý|thẩm\s+định|đề\s+xuất|triển\s+khai|tóm\s+tắt))"
-)
+
+def _is_pure_ack(text: str) -> bool:
+    if not re.search(_ACK_CORE_RE, text):
+        return False
+    return re.sub(r"[\s.,!~;:…—–\-]+", "", re.sub(_ACK_STRIP_RE, " ", text)) == ""
 
 _HARD_RE = (
     r"(?:\b(?:prove|closed[- ]form|combinatorial|optimization\s+problem|invariant|counterexample|"
@@ -95,8 +104,8 @@ def _posteriors(text: str, tok: int, turns: int, code: bool, is_wrap: bool) -> t
     n_hard = min(3, len(re.findall(_HARD_RE, text)))
     n_med = min(3, len(re.findall(_MED_RE, text)))
     s_easy = 0.8 if (tok < 180 and turns <= 2) else (0.7 if (tok >= 550 and turns <= 2 and not code) else -0.3)
-    s_med = 0.7 if (120 <= tok < 550 or (3 <= turns <= 6)) else 0.0
-    s_hard = 0.6 if (turns >= 7 or (tok >= 250 and code)) else (-0.4 if tok < 150 and turns <= 2 else 0.1)
+    s_med = 0.7 if (120 <= tok < 550 or (3 <= turns <= 6) or (turns >= 7 and tok < 60 and n_hard == 0)) else 0.0
+    s_hard = 0.6 if ((turns >= 7 and (tok >= 60 or code)) or (tok >= 250 and code)) else (-0.9 if (turns >= 7 and tok < 60 and n_hard == 0 and not code) else (-0.4 if tok < 150 and turns <= 2 else 0.1))
     s_hard += 2.6 * n_hard
     s_med += 1.9 * n_med - 0.5 * n_hard
     s_easy -= (2.6 if n_hard > 0 else 0.0) + (1.8 if n_med > 0 else 0.0)
@@ -118,10 +127,7 @@ def route(ctx: RequestContext) -> Tier:
     text = unicodedata.normalize("NFC", clipped).lower().strip()
     is_wrap = bool(re.search(_WRAP_RE, text[:180]))
     is_ack = (
-        not code and tok <= 45 and len(raw) <= 220 and "?" not in text
-        and len(text.split()) <= 14 and not re.search(_HARD_RE, text)
-        and not re.search(_MED_RE, text) and not re.search(_TASK_RE, text)
-        and bool(re.search(_ACK_RE, text))
+        not code and tok <= 45 and len(raw) <= 220 and "?" not in text and _is_pure_ack(text)
     )
     if is_ack and rates.get("cheap", 1.0) <= _ERR_LIMIT and _p_breach("cheap", tok, sla) < 0.25:
         return "cheap"

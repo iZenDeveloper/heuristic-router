@@ -393,6 +393,26 @@ def test_blocker1_short_high_turn_real_tasks() -> None:
         assert router.route(ack_ctx) == "cheap", f"Pure ack not routed to cheap ({user_tier})"
 
 
+def test_blocker1_round3_inverted_ack_residual() -> None:
+    healthy = {"cheap": 0.01, "mid": 0.01, "strong": 0.01}
+    real_tasks = [
+        ("Perfect. Port it to Rust", 6, 8, False),
+        ("Ok, vẫn lỗi 500 khi đơn hàng rỗng", 10, 9, False),
+        ("Thanks! Same thing but for the orders table", 9, 7, False),
+    ]
+    pure_acks = [
+        ("cảm ơn nhé", 10, 7, False),
+        ("Looks good, keep it as is.", 7, 9, False),
+    ]
+    for user_tier in ("free", "paid"):
+        for text, tok, turns, code in real_tasks:
+            ctx = RequestContext(text, tok, turns, code, user_tier, 8000, healthy)
+            assert router.route(ctx) != "cheap", f"Misrouted real task to cheap ({user_tier}): {text}"
+        for text, tok, turns, code in pure_acks:
+            ctx = RequestContext(text, tok, turns, code, user_tier, 8000, healthy)
+            assert router.route(ctx) == "cheap", f"Pure ack not cheap ({user_tier}): {text}"
+
+
 def test_major4_simple_wrappers_not_strong() -> None:
     healthy = {"cheap": 0.01, "mid": 0.01, "strong": 0.01}
     cases = [
