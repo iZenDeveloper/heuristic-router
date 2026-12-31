@@ -621,44 +621,44 @@ def _sigmoid(x: float) -> float:
 
 
 def structure_only_baseline(ctx: RequestContext) -> Tier:
-    """Keyword-free reference baseline using only structural metadata & SLA/errors.
+    """Strong keyword-free reference baseline (r1_cand_c logistic EU).
 
-    Ignores prompt_text and user_tier completely to isolate the marginal value
-    of lexical/intent routing over structural features alone.
+    Uses only structural metadata (prompt_tokens, history_turns, has_code_or_json),
+    SLA, and error rates. Ignores prompt_text and user_tier completely to isolate
+    the marginal value of lexical/intent routing over a strong structural router.
     """
-    norm_cost: dict[Tier, float] = {"cheap": 0.031, "mid": 0.219, "strong": 1.0}
-    lat_base: dict[Tier, float] = {"cheap": 200.0, "mid": 555.0, "strong": 1425.0}
-    lat_slope: dict[Tier, float] = {"cheap": 0.05, "mid": 0.11, "strong": 0.24}
-    lat_sigma: dict[Tier, float] = {"cheap": 0.17, "mid": 0.17, "strong": 0.18}
+    norm_cost: dict[Tier, float] = {"cheap": 0.03125, "mid": 0.21875, "strong": 1.0}
+    lat_base: dict[Tier, float] = {"cheap": 198.2, "mid": 553.3, "strong": 1439.5}
+    lat_slope: dict[Tier, float] = {"cheap": 0.0407, "mid": 0.0937, "strong": 0.1606}
+    lat_sigma: dict[Tier, float] = {"cheap": 0.1593, "mid": 0.1755, "strong": 0.1690}
+    weights: dict[Tier, tuple[float, ...]] = {
+        "cheap": (-0.166, -1.146, -1.011, -0.153, -0.074, 2.245, 1.740),
+        "mid": (1.369, -1.360, -0.533, -0.699, -0.109, 2.213, 1.118),
+        "strong": (1.942, 0.041, -0.376, -0.061, -0.150, 0.537, 0.492),
+    }
     sqrt2 = math.sqrt(2.0)
 
     tok = ctx.prompt_tokens
     turns = ctx.history_turns
-    code = ctx.has_code_or_json
+    code = 1.0 if ctx.has_code_or_json else 0.0
     sla = ctx.sla_max_ms
     rates = ctx.current_error_rate
 
-    # Structural difficulty prior without inspecting text or user_tier.
-    diff = -0.35
-    if turns >= 7:
-        diff += 1.45
-    elif turns >= 3:
-        diff += 0.45
-    if code:
-        diff += 0.60
-    diff += 0.85 * max(0.0, min(tok - 120, 1200) / 1200.0)
-    if tok < 70 and not code and turns < 3:
-        diff -= 1.25
-
-    probs: dict[Tier, float] = {
-        "cheap": _sigmoid(-1.10 - 1.90 * diff),
-        "mid": _sigmoid(1.20 - 1.60 * diff),
-        "strong": _sigmoid(2.70 - 1.15 * diff),
-    }
+    feats = (
+        1.0,
+        math.log1p(tok) / 7.0,
+        1.0 if 3 <= turns <= 6 else 0.0,
+        1.0 if turns >= 7 else 0.0,
+        code,
+        1.0 if tok < 180 and turns <= 2 else 0.0,
+        1.0 if tok >= 550 and turns <= 2 and code == 0.0 else 0.0,
+    )
 
     best_tier: Tier = "mid"
     best_util = -1e9
     for tier in TIERS:
+        w = weights[tier]
+        q_hat = _sigmoid(sum(wi * xi for wi, xi in zip(w, feats)))
         if sla <= 0:
             p_breach = 1.0
         else:
@@ -667,7 +667,7 @@ def structure_only_baseline(ctx: RequestContext) -> Tier:
             z = (math.log(sla / mu) + 0.5 * sigma * sigma) / (sigma * sqrt2)
             p_breach = 0.5 * math.erfc(z)
         err_pen = 3.0 if rates.get(tier, 1.0) > ERROR_RATE_THRESHOLD else 0.0
-        util = probs[tier] - 0.3 * norm_cost[tier] - 2.0 * p_breach - err_pen
+        util = q_hat - 0.3 * norm_cost[tier] - 2.0 * p_breach - err_pen
         if util > best_util:
             best_util = util
             best_tier = tier
