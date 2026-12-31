@@ -2,6 +2,13 @@
 
 A self-contained Python benchmark demonstrating **Heuristic Learning** for a **Multi-Model API Router** (`cheap` | `mid` | `strong`): evolving pure, deterministic Python heuristics (zero neural networks, zero LLM calls at inference) against a subprocess-isolated evaluator and noisy synthetic benchmark.
 
+## Giới hạn
+
+Các điểm số trong README đo trên dữ liệu tổng hợp. Trên 8.268 câu hỏi thật
+của RouterArena, router đưa 97% câu vào `mid` và chỉ hơn chọn ngẫu nhiên cùng
+tỷ lệ tier 0,07 điểm phần trăm (CI 95%: -0,02 đến 0,17).
+Chưa nên dùng phần chọn tier theo nội dung cho production.
+
 ## Directory Layout
 
 ```text
