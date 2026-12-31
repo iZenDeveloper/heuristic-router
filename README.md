@@ -111,3 +111,8 @@ python3 scripts/verify_history_eval.py --splits dev,val,holdout
 # Run full contract, sandbox isolation, timeout, invariant & README sync suite
 pytest -v
 ```
+
+## Platform Support
+
+- `eval.py` runs on **Linux and macOS (POSIX)** only, because its subprocess sandbox depends on Python's POSIX `resource` (`RLIMIT_NOFILE` / `RLIMIT_NPROC`) and `select` modules on pipe file descriptors.
+- On Windows, run the evaluator and test suite inside **WSL2** or a Linux container. (`router.py` itself is pure portable Python stdlib.)
