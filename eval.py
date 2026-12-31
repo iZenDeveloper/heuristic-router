@@ -767,6 +767,8 @@ def evaluate(
         return 1, {"error": f"Sandbox execution failed: {exc}", "avg_score": -9999.0}, [], []
 
     tier_counts: dict[str, int] = {t: 0 for t in TIERS}
+    unconstrained_count = 0
+    unconstrained_tier_counts: dict[str, int] = {t: 0 for t in TIERS}
     total_score = 0.0
     total_filter_mid_score = 0.0
     total_filter_mid_cost = 0.0
@@ -790,6 +792,13 @@ def evaluate(
         struct_info = score_request(eval_ctx, gt, structure_only_baseline(eval_ctx))
 
         tier_counts[chosen] += 1
+        if all(
+            float(eval_ctx.current_error_rate[t]) <= ERROR_RATE_THRESHOLD
+            and float(gt[t]["latency_ms"]) <= eval_ctx.sla_max_ms
+            for t in TIERS
+        ):
+            unconstrained_count += 1
+            unconstrained_tier_counts[chosen] += 1
         total_score += info["score"]
         total_filter_mid_score += fmid_info["score"]
         total_filter_mid_cost += fmid_info["cost_usd"]
@@ -919,6 +928,14 @@ def evaluate(
         "cost_savings_pct": round(cost_savings_pct, 2),
         "tier_dist": {t: round(tier_counts[t] / n * 100.0, 2) for t in TIERS},
         "tier_counts": tier_counts,
+        "unconstrained_count": unconstrained_count,
+        "unconstrained_tier_counts": unconstrained_tier_counts,
+        "unconstrained_tier_dist": {
+            t: round(unconstrained_tier_counts[t] / unconstrained_count * 100.0, 2)
+            if unconstrained_count > 0
+            else 0.0
+            for t in TIERS
+        },
         "sla_violation_rate": round(sla_violations / n, 6),
         "sla_violations": sla_violations,
         "err_violation_rate": round(err_violations / n, 6),
@@ -1011,6 +1028,12 @@ def main() -> None:
     print(
         f"  Tier Distribution   : cheap={summary['tier_dist']['cheap']:.1f}% "
         f"| mid={summary['tier_dist']['mid']:.1f}% | strong={summary['tier_dist']['strong']:.1f}%"
+    )
+    print(
+        f"  Unconstrained Dist  : cheap={summary['unconstrained_tier_dist']['cheap']:.1f}% "
+        f"| mid={summary['unconstrained_tier_dist']['mid']:.1f}% "
+        f"| strong={summary['unconstrained_tier_dist']['strong']:.1f}% "
+        f"(n={summary['unconstrained_count']}/{summary['n_records']}, no SLA/outage penalty)"
     )
     print(
         f"  SLA Violations      : {summary['sla_violations']}/{summary['n_records']} "

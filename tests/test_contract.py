@@ -518,6 +518,7 @@ def test_eval_val_hides_individual_errors_and_host_paths() -> None:
     assert "val_" not in proc.stdout
     assert "Filter-Mid Baseline" in proc.stdout
     assert "Struct-Only Baseline" in proc.stdout
+    assert "Unconstrained Dist" in proc.stdout
 
     proc_json = subprocess.run(
         [PYTHON_BIN, str(ROOT / "eval.py"), "--split", "val", "--router", str(ROOT / "router.py"), "--json"],
@@ -537,5 +538,9 @@ def test_eval_val_hides_individual_errors_and_host_paths() -> None:
         "cost_delta_vs_filter_mid_pct",
         "cost_ratio_vs_filter_mid",
         "cost_delta_vs_structure_only_pct",
+        "unconstrained_count",
+        "unconstrained_tier_counts",
+        "unconstrained_tier_dist",
     ):
         assert key in payload, f"Missing JSON key: {key}"
+    assert sum(payload["unconstrained_tier_counts"].values()) == payload["unconstrained_count"]
