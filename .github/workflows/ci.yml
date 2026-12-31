@@ -33,14 +33,11 @@ jobs:
           python data_gen.py
           sha256sum -c checksums.sha256
 
-      - name: Verify README tables match runs/history.json
+      - name: Verify README tables and candidate diffs match runs/history.json
         run: python scripts/render_readme_table.py --check
 
       - name: Run contract, sandbox, invariant & README sync tests
         run: pytest -v
 
-      - name: Run evaluator across splits
-        run: |
-          python eval.py --split dev --router router.py
-          python eval.py --split val --router router.py
-          python eval.py --split holdout --router router.py
+      - name: Verify live eval.py scores match runs/history.json across all splits
+        run: python scripts/verify_history_eval.py --splits dev,val,holdout

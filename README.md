@@ -1,4 +1,4 @@
-# heuristic-router (v3 — Subprocess Sandbox & Blind Holdout)
+# heuristic-router (v4 — Subprocess Sandbox, Instruction Isolation & Blind Holdout)
 
 A self-contained Python benchmark demonstrating **Heuristic Learning** for a **Multi-Model API Router** (`cheap` | `mid` | `strong`): evolving pure, deterministic Python heuristics (zero neural networks, zero LLM calls at inference) against a subprocess-isolated evaluator and noisy synthetic benchmark.
 
@@ -6,45 +6,47 @@ A self-contained Python benchmark demonstrating **Heuristic Learning** for a **M
 
 ```text
 heuristic-router/
-├── schema.py                # Frozen RequestContext dataclass (MappingProxyType error rates)
-├── router.py                # Target routing function (the ONLY code file evolved in Phase 2)
-├── data_gen.py              # Deterministic synthetic benchmark generator (seed=20261231)
-├── eval.py                  # Subprocess-isolated evaluator + Filter-Mid & Structure-Only baselines
+├── schema.py                   # Frozen RequestContext dataclass (MappingProxyType error rates)
+├── router.py                   # Target routing function (the ONLY code file evolved in Phase 2)
+├── data_gen.py                 # Deterministic synthetic benchmark generator (seed=20270101)
+├── eval.py                     # Subprocess-isolated evaluator + Filter-Mid & r1_cand_c baselines
 ├── scripts/
-│   └── render_readme_table.py # Auto-generates & verifies README tables from runs/history.json
-├── checksums.sha256         # Phase 1 SHA-256 lockfile verified in CI
-├── pyproject.toml           # Python >= 3.10 metadata (zero runtime dependencies)
-├── .github/workflows/ci.yml # GitHub Actions CI (Python 3.10 / 3.11 / 3.12)
+│   ├── render_readme_table.py  # Auto-generates & verifies README tables/takeaways from history.json
+│   └── verify_history_eval.py  # Verifies live eval.py scores match runs/history.json in CI
+├── checksums.sha256            # Phase 1 SHA-256 lockfile verified in CI
+├── pyproject.toml              # Python >= 3.10 metadata (zero runtime dependencies)
+├── .github/workflows/ci.yml    # GitHub Actions CI (Python 3.10 / 3.11 / 3.12)
 ├── tests/
-│   ├── test_contract.py     # Contract, AST/sandbox exploits, OS isolation, ack/wrapper & O(1) tests
-│   ├── test_invariants.py   # Intentional user_tier invariance tests
-│   └── test_readme_sync.py  # Verifies README tables match runs/history.json
+│   ├── test_contract.py        # Contract, sandbox exploits, timeout, ack, doc-split & O(1) tests
+│   ├── test_invariants.py      # Intentional user_tier invariance tests
+│   └── test_readme_sync.py     # Verifies README tables & candidate diffs match runs/history.json
 ├── data/
-│   ├── dev.jsonl            # 500 records (full Top-5 error diagnostics allowed)
-│   ├── val.jsonl            # 300 records (aggregate metrics only)
-│   └── holdout.jsonl        # 200 records (fresh unseen domains, physically isolated in Phase 2)
+│   ├── dev.jsonl               # 500 records (full Top-5 error diagnostics allowed)
+│   ├── val.jsonl               # 300 records (aggregate metrics only)
+│   └── holdout.jsonl           # 200 records (fresh unseen domains, physically isolated in Phase 2)
 └── runs/
-    └── history.json         # Full score progression, dev-val gaps, diffs & blind holdout result
+    └── history.json            # Full metrics, dev-val gaps, candidate diffs & blind holdout result
 ```
 
-## Security & Robustness Architecture (Addressing Round 2 Review)
+## Security & Robustness Architecture (Rounds 1–3 Review Hardening)
 
-1. **OS-Level Subprocess Sandbox (`eval.py`, `[BLOCKER 2]`)**:
-   - **Primary boundary**: `router.py` runs inside a dedicated `python -I` child process in an empty temporary cwd with `resource.setrlimit(RLIMIT_NOFILE, (0, 0))` (and best-effort `RLIMIT_NPROC=(0, 0)`) applied *before* compiling or executing router code. The worker only receives `RequestContext` dicts over stdin/stdout pipes and never sees `ground_truth`, `eval.py`, or any `data/` path.
-   - **Defense-in-depth AST & runtime guard**: Removes `operator` and `string` from the strict import allowlist, bans `gi_frame`/`cr_frame`/`ag_frame`/`tb_frame`/`f_back`/`f_globals`/`f_locals`/`f_builtins`/`from_dict`, forbids **all** attribute assignments/deletions (`ast.Store` / `ast.Del`), wraps `current_error_rate` in `types.MappingProxyType`, and retains an immutable reference to `RequestContext.from_dict` inside the worker.
-2. **Safe Pure-Ack Guard & Short High-Turn Real Tasks (`router.py` & `data_gen.py`, `[BLOCKER 1]`)**:
-   - Eliminates the broken `(turns >= 7 and tok < 65)` auto-ack shortcut. Messages only qualify as `is_ack` when matching gratitude/confirmation with `not has_code_or_json`, short token/word count, no `"?"`, zero hard/medium cues, and zero general task/imperative verbs.
-   - Benchmark v3 (`seed=20261231`) adds `medium_high_turn_short` and `hard_high_turn_short` archetypes so high-turn terse requests are actively tested alongside pure acknowledgements.
-3. **Simple-Wrapper Suppression & Disjoint Holdout (`router.py`, `[MAJOR 4]`)**:
-   - Grammar/spelling/proofread, translation, and plain-language definition prefixes suppress hard-term escalation inside quoted payloads and avoid ambiguous bare `"proof"` triggers.
-   - `data_gen.py` uses brand-new unseen holdout domains (geothermal dispatch, railway interlocking, actuarial treaties, clinical trials, crane telemetry, hydrology). Phase 2 ran inside a fresh-context isolated subagent while `data_gen.py` and `data/holdout.jsonl` were physically removed from the workspace.
-   - Post-audit decontamination stripped review-specific test phrases from `_HARD_RE` before locking final `router.py` (all 16 tests still pass).
-4. **Two Reference Baselines + Cost Deltas (`eval.py`, `[MAJOR 5]`)**:
-   - Compares every router against both `Filter-Mid Baseline` (outage + fixed SLA filter) and `Structure-Only Baseline` (metadata-only expected utility, zero keywords, zero `user_tier`), reporting paired 95% confidence intervals and signed cost deltas.
-5. **Intentional `user_tier` Invariance (`router.py`, `[MINOR 6]`)**:
-   - `ctx.user_tier` is intentionally unused because the objective weights quality (`1.0`) and normalized cost (`-0.3`) identically for `free` and `paid`; omitting it avoids plan-tier shortcut overfitting and is verified by `tests/test_invariants.py`.
-6. **Auto-Generated Tables Verified in CI (`scripts/render_readme_table.py`, `[BLOCKER 3]`)**:
-   - All results tables below are generated directly from `runs/history.json` and checked on every push/PR in GitHub Actions and `pytest`.
+1. **OS-Level Subprocess Sandbox with Real `select()` Timeout**:
+   - `router.py` runs inside a dedicated `python -I` child process in an empty temporary cwd with `resource.setrlimit(RLIMIT_NOFILE, (0, 0))` (and best-effort `RLIMIT_NPROC=(0, 0)`) applied *before* compiling or executing router code. Only `RequestContext` dicts cross unbuffered binary stdin/stdout pipes; the worker never sees `ground_truth`, `eval.py`, or any `data/` path.
+   - Pipe reads use `select.select()` + `os.read()` with a monotonic deadline (`--timeout`, default `15.0s`), immediately killing hung routers (e.g. `while True: pass`).
+   - Defense-in-depth AST allowlist bans `operator`, `string`, `re.compile`, frame/generator attributes (`gi_frame`, `cr_frame`, `ag_frame`, `tb_frame`, `f_back`, `f_globals`, `f_locals`, `f_builtins`, `from_dict`), all attribute assignments/deletions, private attrs, and `.format()`.
+2. **Inverted Allowlist-Residual `is_ack` (No Verb Denylist)**:
+   - `_is_pure_ack()` strips only explicit gratitude/closing phrases and politeness particles plus whitespace/punctuation; if **any** residual token remains, the message is **not** an acknowledgement and cannot shortcut to `cheap`.
+   - Short high-turn messages with real tasks (`medium_high_turn_short`, `hard_high_turn_short`) are explicitly modeled in `data_gen.py` (`seed=20270101`).
+3. **Instruction-Only Scanning & Multi-Signal Short-Prompt Rule**:
+   - Slices `raw[:2400]` in `O(1)`, splits on `"\n\n"`, and scans **only** the leading instruction paragraph (`<= 900` chars) so hard-sounding phrases inside pasted documents (`easy_doc_with_hard_terms`) never trigger `strong`.
+   - Short prompts (`tok < 60` or `< 25` instruction words) require `>= 2` distinct hard signals before escalating to `strong`; simple outer wrappers (`grammar`/`spelling`/`proofread`, `translate`, `là gì`/`what does ... mean`) suppress payload escalation; overly generic words (`kiến trúc`, `architecture`, `concurrent`, `thẩm định`) are prohibited from regex cues.
+4. **Strong Reference Baselines & Unconstrained Tier Distribution**:
+   - `eval.py` compares against both `Filter-Mid Baseline` (outage + fixed SLA filter) and strong **`Structure-Only Baseline` (`r1_cand_c` 7-feature L2-regularized logistic EU, zero keywords, zero `user_tier`)**, reporting paired 95% CIs, cost deltas, and unconstrained tier distribution (requests where all 3 tiers meet SLA and `error_rate <= 0.1`).
+5. **Intentional `user_tier` Invariance**:
+   - `ctx.user_tier` is intentionally unused because quality (`1.0`) and normalized cost (`-0.3`) carry identical weights across plans; verified by `tests/test_invariants.py`.
+6. **Reproducible Evolution History & Live CI Verification**:
+   - Every candidate across all 3 blind evolution rounds stores full `dev`/`val` metrics and a relative `diff_from_prev` in `runs/history.json`.
+   - CI enforces `sha256sum -c checksums.sha256`, deterministic `data_gen.py`, `render_readme_table.py --check`, `pytest -v`, and live `scripts/verify_history_eval.py` across `dev`, `val`, and `holdout`.
 
 ## Scoring Formula
 
@@ -55,33 +57,40 @@ penalty   = (2.0 if latency_ms(chosen) > ctx.sla_max_ms else 0.0)
 score_i   = 1.0 * quality(chosen) - 0.3 * norm_cost - penalty
 ```
 
-## Evolution Results (v3 — Seed `20261231`)
+## Evolution Results (v4 — Seed `20270101`)
 
 <!-- BEGIN:RESULTS_TABLE -->
 
-| Version | Split | Avg Score | Filter-Mid | Gain vs Filter-Mid (95% CI) | Cost vs Filter-Mid | Struct-Only | Gain vs Struct-Only (95% CI) | Quality Pass | Cost Savings vs Strong | SLA Viol. | Error Viol. | LOC | Latency p95 / 800KB |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| Naive Token Baseline | `dev` | `0.2146` | `0.4971` | -0.2825 `[-0.3561, -0.2089]` | +14.82% (1.15x) | `0.5698` | -0.3552 `[-0.4319, -0.2785]` | `51.20%` | `77.43%` | `16 (3.20%)` | `31 (6.20%)` | `12` | `0.0004 / 0.0002 ms` |
-| Naive Token Baseline | `val` | `0.1974` | `0.5276` | -0.3302 `[-0.4284, -0.2320]` | +28.27% (1.28x) | `0.5538` | -0.3564 `[-0.4580, -0.2548]` | `51.33%` | `73.47%` | `9 (3.00%)` | `20 (6.67%)` | `12` | `0.0004 / 0.0002 ms` |
-| Round 1 (`r1_cand_c`, Structure-Only) | `dev` | `0.5931` | `0.4971` | +0.0961 `[+0.0612, +0.1310]` | +218.06% (3.18x) | `0.5698` | +0.0234 `[+0.0024, +0.0443]` | `77.00%` | `37.47%` | `1 (0.20%)` | `0 (0.00%)` | `61` | `0.0165 / 0.0047 ms` |
-| Round 1 (`r1_cand_c`, Structure-Only) | `val` | `0.5980` | `0.5276` | +0.0704 `[+0.0291, +0.1116]` | +193.68% (2.94x) | `0.5538` | +0.0442 `[+0.0170, +0.0713]` | `78.67%` | `39.25%` | `2 (0.67%)` | `0 (0.00%)` | `61` | `0.0198 / 0.0056 ms` |
-| Round 2 (`r2_cand_c`, Bilingual EU) | `dev` | `0.6079` | `0.4971` | +0.1109 `[+0.0765, +0.1452]` | +147.98% (2.48x) | `0.5698` | +0.0382 `[+0.0105, +0.0658]` | `74.20%` | `51.25%` | `3 (0.60%)` | `0 (0.00%)` | `138` | `0.4500 / 0.5040 ms` |
-| Round 2 (`r2_cand_c`, Bilingual EU) | `val` | `0.6016` | `0.5276` | +0.0740 `[+0.0340, +0.1140]` | +130.51% (2.31x) | `0.5538` | +0.0478 `[+0.0127, +0.0830]` | `74.67%` | `52.32%` | `3 (1.00%)` | `0 (0.00%)` | `138` | `0.4254 / 0.4465 ms` |
-| Round 3 (`r3_cand_c`, Bilingual EU) | `dev` | `0.6177` | `0.4971` | +0.1206 `[+0.0886, +0.1526]` | +152.97% (2.53x) | `0.5698` | +0.0479 `[+0.0227, +0.0732]` | `74.60%` | `50.27%` | `1 (0.20%)` | `0 (0.00%)` | `138` | `0.4767 / 0.5308 ms` |
-| Round 3 (`r3_cand_c`, Bilingual EU) | `val` | `0.6079` | `0.5276` | +0.0803 `[+0.0398, +0.1207]` | +132.25% (2.32x) | `0.5538` | +0.0541 `[+0.0217, +0.0865]` | `74.67%` | `51.96%` | `2 (0.67%)` | `0 (0.00%)` | `138` | `0.3724 / 0.4292 ms` |
-| **Audited Final (`r3_cand_c_decontaminated`)** | `dev` | `0.6176` | `0.4971` | +0.1205 `[+0.0885, +0.1525]` | +153.15% (2.53x) | `0.5698` | +0.0478 `[+0.0226, +0.0731]` | `74.60%` | `50.24%` | `1 (0.20%)` | `0 (0.00%)` | `135` | `0.3830 / 0.3948 ms` |
-| **Audited Final (`r3_cand_c_decontaminated`)** | `val` | `0.6077` | `0.5276` | +0.0801 `[+0.0396, +0.1205]` | +132.50% (2.33x) | `0.5538` | +0.0539 `[+0.0215, +0.0863]` | `74.67%` | `51.91%` | `2 (0.67%)` | `0 (0.00%)` | `135` | `0.3719 / 0.4024 ms` |
-| **Blind Holdout (single final run)** | `holdout` | `0.5464` | `0.4812` | +0.0652 `[+0.0124, +0.1180]` | +187.09% (2.87x) | `0.5282` | +0.0183 `[-0.0092, +0.0458]` | `70.00%` | `48.63%` | `1 (0.50%)` | `0 (0.00%)` | `143` | `0.4108 / 0.3883 ms` |
+| Version | Split | Avg Score | Filter-Mid | Gain vs Filter-Mid (95% CI) | Cost vs Filter-Mid | Struct-Only (`r1_cand_c`) | Gain vs Struct-Only (Cost Δ) | Quality Pass | Cost Savings vs Strong | Unconstrained Dist (c/m/s%) | SLA Viol. | Error Viol. | LOC | Latency p95 / 800KB |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Naive Token Baseline | `dev` | `0.2856` | `0.5310` | -0.2453 `[-0.3122, -0.1784]` | +22.19% (1.22x) | `0.6128` | -0.3272 `[-0.3973, -0.2571]` (-60.01%) | `50.40%` | `75.94%` | `49.4/44.5/6.1% (n=344)` | `12 (2.40%)` | `20 (4.00%)` | `12` | `0.0003 / 0.0002 ms` |
+| Naive Token Baseline | `val` | `0.1680` | `0.4789` | -0.3109 `[-0.4026, -0.2191]` | +58.52% (1.59x) | `0.5389` | -0.3709 `[-0.4717, -0.2700]` (-50.96%) | `46.33%` | `69.74%` | `46.5/44.5/8.9% (n=202)` | `11 (3.67%)` | `16 (5.33%)` | `12` | `0.0004 / 0.0002 ms` |
+| Round 1 (`r1_cand_c`, Structure-Only) | `dev` | `0.6074` | `0.5310` | +0.0764 `[+0.0407, +0.1122]` | +205.36% (3.05x) | `0.6128` | -0.0054 `[-0.0149, +0.0041]` (-0.07%) | `78.80%` | `39.89%` | `0.3/36.6/63.1% (n=344)` | `2 (0.40%)` | `0 (0.00%)` | `65` | `0.0251 / 0.0116 ms` |
+| Round 1 (`r1_cand_c`, Structure-Only) | `val` | `0.5447` | `0.4789` | +0.0658 `[+0.0181, +0.1136]` | +220.91% (3.21x) | `0.5389` | +0.0058 `[+0.0001, +0.0115]` (-0.72%) | `73.67%` | `38.75%` | `0.5/38.6/60.9% (n=202)` | `3 (1.00%)` | `0 (0.00%)` | `65` | `0.0139 / 0.0058 ms` |
+| Round 2 (kept `r1_cand_c`, Structure-Only) | `dev` | `0.6074` | `0.5310` | +0.0764 `[+0.0407, +0.1122]` | +205.36% (3.05x) | `0.6128` | -0.0054 `[-0.0149, +0.0041]` (-0.07%) | `78.80%` | `39.89%` | `0.3/36.6/63.1% (n=344)` | `2 (0.40%)` | `0 (0.00%)` | `65` | `0.0251 / 0.0116 ms` |
+| Round 2 (kept `r1_cand_c`, Structure-Only) | `val` | `0.5447` | `0.4789` | +0.0658 `[+0.0181, +0.1136]` | +220.91% (3.21x) | `0.5389` | +0.0058 `[+0.0001, +0.0115]` (-0.72%) | `73.67%` | `38.75%` | `0.5/38.6/60.9% (n=202)` | `3 (1.00%)` | `0 (0.00%)` | `65` | `0.0139 / 0.0058 ms` |
+| Round 3 (`r3_cand_c`, Bilingual EU) | `dev` | `0.6303` | `0.5310` | +0.0993 `[+0.0686, +0.1299]` | +124.71% (2.25x) | `0.6128` | +0.0174 `[-0.0090, +0.0438]` (-26.46%) | `75.00%` | `55.76%` | `11.1/59.6/29.4% (n=344)` | `3 (0.60%)` | `0 (0.00%)` | `129` | `0.1427 / 0.3703 ms` |
+| Round 3 (`r3_cand_c`, Bilingual EU) | `val` | `0.5552` | `0.4789` | +0.0763 `[+0.0334, +0.1192]` | +148.19% (2.48x) | `0.5389` | +0.0163 `[-0.0240, +0.0566]` (-23.22%) | `69.67%` | `52.63%` | `8.9/57.9/33.2% (n=202)` | `4 (1.33%)` | `0 (0.00%)` | `129` | `0.1641 / 0.3867 ms` |
+| **Audited Final (`r3_cand_c_decontaminated`)** | `dev` | `0.6303` | `0.5310` | +0.0993 `[+0.0686, +0.1299]` | +124.71% (2.25x) | `0.6128` | +0.0174 `[-0.0090, +0.0438]` (-26.46%) | `75.00%` | `55.76%` | `11.1/59.6/29.4% (n=344)` | `3 (0.60%)` | `0 (0.00%)` | `129` | `0.1368 / 0.3669 ms` |
+| **Audited Final (`r3_cand_c_decontaminated`)** | `val` | `0.5552` | `0.4789` | +0.0763 `[+0.0334, +0.1192]` | +148.19% (2.48x) | `0.5389` | +0.0163 `[-0.0240, +0.0566]` (-23.22%) | `69.67%` | `52.63%` | `8.9/57.9/33.2% (n=202)` | `4 (1.33%)` | `0 (0.00%)` | `129` | `0.1816 / 0.3913 ms` |
+| **Blind Holdout (single final run)** | `holdout` | `0.6322` | `0.5410` | +0.0912 `[+0.0412, +0.1412]` | +115.01% (2.15x) | `0.5846` | +0.0477 `[+0.0054, +0.0899]` (-31.63%) | `74.50%` | `58.04%` | `10.8/65.9/23.3% (n=129)` | `1 (0.50%)` | `0 (0.00%)` | `129` | `0.1567 / 0.3857 ms` |
 
 ### Blind Holdout Baseline Decomposition (`data/holdout.jsonl`, single run)
 
 | Router / Baseline | Avg Score | Final Router Gain Over Row (95% CI) | Final Router Cost Δ Over Row | Notes |
 | :--- | :---: | :---: | :---: | :--- |
-| `Filter-Mid Baseline` | `0.4812` | `+0.0652` `[+0.0124, +0.1180]` | `+187.09% (2.87x)` | Outage (`<=0.1`) + fixed SLA filter |
-| `Structure-Only Baseline` | `0.5282` | `+0.0183` `[-0.0092, +0.0458]` | `+2.95%` | Metadata-only EU (no keywords, no `user_tier`) |
-| **Final `router.py` (`143` LOC)** | **`0.5464`** | — | — | `pass=70.00%`, `tier=26.0% / 34.5% / 39.5%`, `err=0`, `sla=1` |
+| `Filter-Mid Baseline` | `0.5410` | `+0.0912` `[+0.0412, +0.1412]` | `+115.01% (2.15x)` | Outage (`<=0.1`) + fixed SLA filter |
+| `Structure-Only Baseline` (`r1_cand_c`) | `0.5846` | `+0.0477` `[+0.0054, +0.0899]` | `-31.63%` | Metadata-only EU (no keywords, no `user_tier`) |
+| **Final `router.py` (`129` LOC)** | **`0.6322`** | — | — | `pass=74.50%`, `tier=21.5/57.5/21.0%`, `unconstrained=10.8/65.9/23.3%` (`n=129/200`), `err=0`, `sla=1` |
 
-*Generated automatically by `python scripts/render_readme_table.py --write` from `runs/history.json`; verified in CI via `--check`.*
+### Key Takeaway (auto-generated from `runs/history.json`)
+
+- **vs `Filter-Mid Baseline`**: `dev` `+0.0993` (`[+0.0686, +0.1299]`, cost `+124.71%`), `val` `+0.0763` (`[+0.0334, +0.1192]`, cost `+148.19%`), `holdout` **`+0.0912`** (`[+0.0412, +0.1412]`, cost `+115.01%`).
+- **vs strong `Structure-Only Baseline` (`r1_cand_c` in `eval.py`)**: `dev` `+0.0174` (`[-0.0090, +0.0438]`, cost `-26.46%`), `val` `+0.0163` (`[-0.0240, +0.0566]`, cost `-23.22%`), `holdout` **`+0.0477`** (`[+0.0054, +0.0899]`, cost **`-31.63%`**).
+- **vs v4 Round 1 keyword-free winner (`r1_cand_c`, fitted on v4 `dev`)**: `dev` `+0.0229` (`0.6074 -> 0.6303`), `val` `+0.0105` (`0.5447 -> 0.5552`).
+- **Unconstrained routing share (no SLA/outage penalty)**: `cheap/mid/strong` = `11.1/59.6/29.4%` (`dev`, `n=344/500`), `8.9/57.9/33.2%` (`val`, `n=202/300`), `10.8/65.9/23.3%` (`holdout`, `n=129/200`).
+
+*Generated automatically by `python scripts/render_readme_table.py --write` from `runs/history.json`; verified in CI via `--check` and `scripts/verify_history_eval.py`.*
 <!-- END:RESULTS_TABLE -->
 
 ## Quickstart
@@ -90,22 +99,15 @@ score_i   = 1.0 * quality(chosen) - 0.3 * norm_cost - penalty
 # Verify frozen Phase 1 SHA-256 checksums
 sha256sum -c checksums.sha256
 
-# Regenerate synthetic dataset (1,000 records, deterministic seed=20261231)
+# Regenerate synthetic dataset (1,000 records, deterministic seed=20270101)
 python3 data_gen.py
 
-# Verify README results tables match runs/history.json
+# Verify README tables & candidate diffs match runs/history.json
 python3 scripts/render_readme_table.py --check
 
-# Run full contract, sandbox isolation, invariant & README sync suite
+# Verify live eval.py outputs match runs/history.json
+python3 scripts/verify_history_eval.py --splits dev,val,holdout
+
+# Run full contract, sandbox isolation, timeout, invariant & README sync suite
 pytest -v
-
-# Evaluate router on any split
-python3 eval.py --split dev --router router.py
-python3 eval.py --split val --router router.py
-python3 eval.py --split holdout --router router.py
 ```
-
-## Key Takeaway for Production
-
-- On `dev` and `val` (in-domain phrasing), adding compound-safe bilingual cues on top of `Structure-Only` adds **`+0.0478` to `+0.0539`** score (95% CI strictly positive) while cutting cost **`-6.56%` to `-10.79%`** vs `Structure-Only`.
-- On the 200-record **completely unseen-domain blind holdout**, the router clearly beats `Filter-Mid` (`+0.0652`, 95% CI `[+0.0124, +0.1180]`), while the marginal gain over keyword-free `Structure-Only` narrows to **`+0.0183`** (95% CI `[-0.0092, +0.0458]`). That reinforces the right production path: keep outage/SLA filtering + structural utility + `O(1)` windowing, and replace synthetic data with real shadow-evaluated gateway logs before trusting lexical heuristics in live traffic.
