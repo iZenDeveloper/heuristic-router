@@ -33,7 +33,10 @@ jobs:
           python data_gen.py
           sha256sum -c checksums.sha256
 
-      - name: Run contract & sandbox test suite
+      - name: Verify README tables match runs/history.json
+        run: python scripts/render_readme_table.py --check
+
+      - name: Run contract, sandbox, invariant & README sync tests
         run: pytest -v
 
       - name: Run evaluator across splits
