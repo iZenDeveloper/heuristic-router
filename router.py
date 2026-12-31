@@ -1,149 +1,129 @@
-"""Empirical-Bayes shrinkage + tail-safe log-normal EU router (v3).
+"""Round 3C: Strongly-regularized (L2=2.5) hybrid logistic EU router.
 
-Design note ([MINOR 6]): `ctx.user_tier` ("free" | "paid") is intentionally
-ignored because the benchmark objective weights quality (1.0) and normalized
-cost (-0.3) identically across user plans. Omitting it prevents plan-tier
-shortcut overfitting and keeps routing consistent for free and paid requests;
-in production with tier-specific budgets, pass `lambda_cost[ctx.user_tier]`
-into the utility term.
+Fitted solely on v4 data/dev.jsonl using refined instruction-only bilingual
+indicators plus log-token length and WLS lognormal latency curves.
+Intentionally ignores ctx.user_tier so free and paid users receive identical
+routing under equal difficulty, SLA, and provider health.
 """
+
+from __future__ import annotations
 
 import math
 import re
 import unicodedata
-from schema import RequestContext, TIERS, Tier
+
+from schema import TIERS, RequestContext, Tier
 
 _ERR_LIMIT = 0.1
-_NORM_COST: dict[Tier, float] = {"cheap": 0.03125, "mid": 0.21875, "strong": 1.0}
-_LAT_BASE: dict[Tier, float] = {"cheap": 198.2, "mid": 553.3, "strong": 1439.5}
-_LAT_SLOPE: dict[Tier, float] = {"cheap": 0.0407, "mid": 0.0937, "strong": 0.1606}
-# Slightly widened sigma (x1.08) hedges against tail SLA breach asymmetry (-2.0 penalty).
-_LAT_SIGMA: dict[Tier, float] = {"cheap": 0.172, "mid": 0.190, "strong": 0.183}
+_COST: dict[Tier, float] = {"cheap": 0.03125, "mid": 0.21875, "strong": 1.0}
+_LAT_A: dict[Tier, float] = {"cheap": 198.7, "mid": 555.0, "strong": 1406.5}
+_LAT_B: dict[Tier, float] = {"cheap": 0.0429, "mid": 0.1015, "strong": 0.2284}
+_LAT_S: dict[Tier, float] = {"cheap": 0.1591, "mid": 0.1669, "strong": 0.1811}
+_WEIGHTS: dict[Tier, tuple[float, ...]] = {
+    "cheap": (0.716, -2.477, -1.669, -1.809, 1.198, 1.354, 0.802, -0.655),
+    "mid": (1.894, -3.333, -0.459, 0.226, 0.864, 0.631, 0.707, -0.410),
+    "strong": (3.197, -1.119, 0.559, -0.147, 0.409, 0.234, 0.668, -0.561),
+}
 _SQRT2 = math.sqrt(2.0)
-
-# Beta(1,1)-smoothed quality matrix strictly from data/dev.jsonl counts.
-_Q_EASY = (0.873, 0.976, 0.928)
-_Q_MED = (0.197, 0.736, 0.921)
-_Q_HARD = (0.043, 0.074, 0.753)
-
-_WRAP_RE = (
-    r"^(?:please\s+|can you\s+|hãy\s+)?(?:(?:fix|check|correct|polish|improve|approve|proofread|edit|"
-    r"sửa(?:\s+lỗi)?|kiểm\s+tra).{0,45}\b(?:grammar|spelling|punctuation|typo|caption|status|chính\s+tả|"
-    r"ngữ\s+pháp|dấu\s+câu)\b|translate\b.{0,85}\b(?:into|to)\b|dịch\b.{0,75}\bsang\b|"
-    r"in\s+(?:simple|plain|everyday)\s+(?:terms|words)\b|what\s+does\b.{0,70}\b(?:mean|stand\s+for)\b|"
-    r"define\s+(?:the\s+)?(?:term|phrase)\b|explain\s+(?:the\s+difference|like\b|in\s+simple)|"
-    r"is\s+this\s+a\s+syntax\s+error\b|classify\s+the\s+sentiment\b|format\s+these\s+two\s+fields\b|"
-    r"(?:summarize|condense)\b.{0,75}\b(?:into|in|tl;?dr|bullet|sentence)\b|tóm\s+tắt\b.{0,65}"
-    r"\b(?:ngắn|trong\s+\d+\s+câu|bản\s+ghi\s+nhớ|ý\s+chính)\b|(?:read|review)\b.{0,105}"
-    r"\blist\s+(?:just\s+|only\s+)?(?:the\s+)?top\s+\d+\b|below\s+is\s+a\s+pasted\b.{0,75}\b(?:memo|notes|article|log)\b)"
+_ACK_CORE = (
+    r"\b(?:thanks?|thank\s+you|thx|ty|got\s+it|understood|sounds?\s+good|looks?\s+good|"
+    r"all\s+good|all\s+set|great|perfect|awesome|nice|cool|ok(?:ay|ie)?|lgtm|noted|"
+    r"cảm\s+ơn|cám\s+ơn|tuyệt\s+vời|đã\s+hiểu|hiểu\s+rồi|ổn\s+rồi|rõ\s+rồi|được\s+rồi|chuẩn\s+rồi)\b"
+)
+_ACK_STRIP = (
+    r"\b(?:thank\s+you(?:\s+(?:so|very)\s+much|\s+a\s+lot)?|thanks?(?:\s+a\s+lot|\s+again|\s+so\s+much)?|"
+    r"no\s+(?:further|more)\s+(?:changes?|edits?|updates?)(?:\s+(?:needed|required))?|"
+    r"nothing\s+(?:else|more)(?:\s+needed)?|that(?:'s|\s+is)\s+(?:all|it|great|perfect|fine|good|clear)|"
+    r"keep\s+it(?:\s+as\s+is|\s+the\s+same)?|leave\s+it\s+as\s+is|sounds?\s+(?:good|great|fine)|"
+    r"looks?\s+(?:good|great|right|clean)|all\s+(?:good|set|clear)|got\s+it|makes?\s+sense|"
+    r"works?\s+for\s+me|good\s+to\s+go|không\s+cần\s+(?:sửa|thêm|chỉnh|thay\s+đổi)(?:\s+(?:gì|nữa))*|"
+    r"giữ\s+nguyên|để\s+nguyên|đã\s+hiểu|hiểu\s+rồi|ổn\s+rồi|rõ\s+rồi|được\s+rồi|chuẩn\s+rồi|"
+    r"xong\s+rồi|tuyệt\s+vời|rất\s+(?:tốt|ổn)|ok(?:ay|ie)?|great|perfect|awesome|nice|cool|cheers|"
+    r"noted|lgtm|thx|ty|understood|fine|please|pls|again|much|very|so|yep|yup|yes|yeah|sure|"
+    r"cảm|cám|ơn|bạn|mình|em|anh|chị|nhé|nha|nhỉ|ạ|ơi|nhiều|lắm|rồi|vậy|là|thế|ổn|rõ|tốt|tuyệt|ngon)\b"
+)
+_PUNCT_WS = r"[\s.,!;:…\-—'\"()\[\]/]+"
+_WRAP_PAT = (
+    r"^(?:please\s+|hãy\s+)?(?:fix\s+(?:the\s+)?(?:grammar|spelling|typos?|punctuation)|"
+    r"check\s+(?:the\s+)?(?:grammar|spelling|punctuation)|proofread|polish|translate\b|define\b|"
+    r"explain\s+(?:in\s+simple|the\s+difference\s+between)|in\s+simple\s+(?:terms|words)|"
+    r"is\s+this\s+a\s+syntax\s+error|what\s+(?:is|are)\b|what\s+does\b.{1,55}\b(?:mean|stand\s+for)\b|"
+    r"sửa\s+(?:lỗi\s+)?(?:chính\s+tả|ngữ\s+pháp|dấu\s+câu)|kiểm\s+tra\s+(?:chính\s+tả|ngữ\s+pháp|dấu\s+câu)|"
+    r"dịch\s+(?:câu|đoạn|sang|ngắn|giúp|từ|nhanh|văn\s+bản)\b|định\s+nghĩa\s+ngắn|giải\s+thích\s+(?:ngắn|đơn\s+giản))"
+    r"|\blà\s+gì\b|\blike\s+i(?:'|’)?m\s+(?:five|5|ten|10)\b|\beli5\b|\bfor\s+a\s+beginner\b"
+)
+_HARD_PATS: tuple[str, ...] = (
+    r"\b(?:prove|proof|invariant\w*|theorem|lemma|closed-?form|amortized|worst-?case|terminat\w*|bound\w*|induction|asymptotic|big-?o|complexity|counterexample)\b|\b(?:chứng\s+minh|bất\s+biến|định\s+lý|khẩu\s+hao|hội\s+tụ|tính\s+đúng\s+đắn|độ\s+phức\s+tạp|quy\s+nạp|phản\s+chứng|cận\s+(?:trên|dưới))\b",
+    r"\b(?:combinatorial|optimization|np-?(?:hard|complete)|knapsack|partition\w*|precedence\s+constraints?|dynamic\s+programming|recurrence|algorithm\w*|capacity-?bounded|minimax|shortest\s+path|convex|scheduling)\b|\b(?:tối\s+ưu\s+hóa|tổ\s+hợp|thuật\s+toán|quy\s+hoạch\s+động|lập\s+lịch|phân\s+hoạch)\b",
+    r"\b(?:deadlock\w*|livelock\w*|race\s+condition\w*|lock-?free|wait-?free|linearizab\w*|serializab\w*|interleaving\w*|starvation|memory\s+barrier|happens-?before|mvcc|snapshot\s+isolation)\b|\b(?:khóa\s+chết|tương\s+tranh|đua\s+tranh|tuần\s+tự\s+hóa|lệch\s+số\s+dư)\b",
+    r"\b(?:parallel\s+writes?|write\s+skew|phantom\s+read|lost\s+update\w*|write\s+contention|atomic(?:ally|ity)?|compare-?and-?swap|double-?spend|two-?phase|saga|outbox)\b|\b(?:xung\s+đột\s+ghi|ghi\s+song\s+song|ghi\s+đè)\b",
+    r"\b(?:zero-?downtime|failover|split-?brain|consensus|raft|paxos|quorum|leader\s+election|exactly-?once|strong\s+consistency|blue-?green)\b|\b(?:không\s+downtime|chuyển\s+đổi\s+dự\s+phòng|đồng\s+thuận|nhất\s+quán)\b",
+    r"\b(?:schema\s+migration\w*|data\s+migration\w*|zero-?downtime\s+migration|migration\s+script|rollback|backfill|crash\b|data\s+loss|idempoten\w*|back-?pressure|write-?ahead)\b|\b(?:không\s+mất\s+(?:bản\s+tin|dữ\s+liệu)|sự\s+cố\s+crash|bền\s+vững|mất\s+đồng\s+bộ)\b",
+    r"\b(?:memory\s+leak\w*|tail-?latency|gc\s+pause\w*|reference\s+cycle\w*|oom|bounded-?memory|streaming\s+parser|intermittent|burst\s+load|heisenbug|flaky|p99|root\s+cause|stack\s+trace|flamegraph|retry\s+storm|circuit\s+breaker|thundering\s+herd|cascading)\b|\b(?:gỡ\s+lỗi|rò\s+rỉ\s+bộ\s+nhớ|độ\s+trễ\s+đuôi|nghẽn\s+cổ\s+chai|tràn\s+bộ\s+nhớ|treo\s+luồng|nguyên\s+nhân\s+gốc|đột\s+biến\s+độ\s+trễ)\b",
+    r"\b(?:json\s+schema|json-?schema|strict\s+(?:nested\s+)?json|if/then/else|conditional\s+dependenc\w*|all\s+rules|exact\s+enum|cross-?field|oneof|anyof|allof|additionalproperties|contradict\w*|discrepanc\w*|inconsisten\w*|reconcil\w*\s+all|audit\s+the\s+evolving)\b|\b(?:lược\s+đồ\s+nghiêm\s+ngặt|điều\s+kiện\s+phụ\s+thuộc|mâu\s+thuẫn|đối\s+chiếu\s+toàn\s+bộ|ràng\s+buộc\s+chéo)\b",
+    r"\b(?:overlapping|conflict\w*\s+clause\w*|edge\s+cases?|retroactiv\w*|eligibilit\w*|indemnif\w*|reimbursement\s+clauses?|force\s+majeure|carve-?out|precedence\s+rule|arbitration|ambigu\w*|loophole)\b|\b(?:xung\s+đột\s+pháp\s+lý|chồng\s+chéo|bất\s+khả\s+kháng|giới\s+hạn\s+bồi\s+thường|tình\s+huống\s+xung\s+đột|hồi\s+tố|ưu\s+tiên\s+áp\s+dụng)\b",
+    r"\b(?:derive|guarantee|redesign|rewrite\b|re-?architect)\b|\b(?:thiết\s+kế\s+lại|viết\s+lại|đảm\s+bảo)\b",
+)
+_MED_PAT = (
+    r"\b(?:email|follow-?up|executive|draft|extract|parse|convert|json|refactor|python\s+function|"
+    r"sql\s+query|helper\s+snippet|paginate|validation|revis\w*|comparison|continuing|"
+    r"previous\s+constraints|feedback\s+from\s+turn|migration\s+risk)\b|\b(?:viết\s+email|so\s+sánh|"
+    r"đề\s+xuất\s+kế\s+hoạch|phân\s+tích\s+quy\s+trình|dựa\s+trên\s+các\s+ý|biên\s+dịch|giao\s+dịch|"
+    r"dịch\s+vụ|chiến\s+dịch|kiểm\s+tra\s+null|tinh\s+chỉnh)\b"
+)
+_EASY_PAT = (
+    r"\b(?:summarize|summary|condense|tl;?dr|bullet|takeaways?|highlights?|digest|memo|caption|"
+    r"sentiment|classify|status\s+update|syntax\s+error|one-?line|release\s+note)\b|"
+    r"\b(?:tóm\s+tắt|gạch\s+đầu\s+dòng|gợi\s+ý|phân\s+loại|bản\s+ghi\s+nhớ)\b"
 )
 
-_ACK_CORE_RE = (
-    r"(?:\b(?:thanks?|thank\s+you|got\s+it|sounds\s+good|all\s+good|all\s+set|looks\s+good|"
-    r"makes\s+sense|all\s+clear|understood|noted|perfect|great|awesome|ok(?:ay|ie|e)?|"
-    r"cheers|appreciate\s+it|no\s+further\s+changes|keep\s+it\s+as\s+is|works\s+for\s+me)\b|"
-    r"(?:cảm\s+ơn|cám\s+ơn|đã\s+hiểu|hiểu\s+rồi|rõ\s+rồi|ổn\s+(?:cả\s+)?rồi|được\s+rồi|tuyệt\s+vời))"
-)
-_ACK_STRIP_RE = (
-    r"(?:\b(?:thank\s+you(?:\s+(?:very|so)\s+much)?|thanks?(?:\s+(?:a\s+lot|so\s+much|again))?|"
-    r"got\s+it|sounds\s+good|all\s+good|all\s+set|looks\s+good|makes\s+sense(?:\s+now)?|all\s+clear|"
-    r"no\s+further\s+changes(?:\s+needed)?|keep\s+it\s+as\s+is|appreciate\s+it|works\s+for\s+me|"
-    r"ok(?:ay|ie|e)?|yep|yup|yes|sure|great|perfect|awesome|nice|cool|understood|noted|clear|cheers)\b|"
-    r"(?:cảm\s+ơn(?:\s+(?:bạn|anh|chị|em|mọi\s+người))?(?:\s+rất)?(?:\s+nhiều)?|"
-    r"cám\s+ơn(?:\s+(?:bạn|anh|chị|em))?(?:\s+nhiều)?|đã\s+hiểu|hiểu\s+rồi|rõ\s+rồi|ổn(?:\s+cả)?\s+rồi|"
-    r"được\s+rồi|tuyệt\s+vời|như\s+vậy(?:\s+là)?\s+(?:rõ|ổn|được)(?:\s+rồi)?|vậy(?:\s+là)?\s+(?:rõ|ổn|được)(?:\s+rồi)?|"
-    r"không\s+cần(?:\s+(?:chỉnh|sửa))?\s+thêm(?:\s+đâu)?|giữ\s+nguyên(?:\s+như\s+vậy)?|"
-    r"(?:bạn|anh|chị|em|mình|nhé|nha|nhỉ|nhá|nhe|ạ|ơi|luôn|nhiều|rất|rồi|đâu|vậy|vâng|dạ)))"
-)
+
+def _sigmoid(x: float) -> float:
+    return 1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, x))))
 
 
 def _is_pure_ack(text: str) -> bool:
-    if not re.search(_ACK_CORE_RE, text):
+    if not text or not re.search(_ACK_CORE, text):
         return False
-    return re.sub(r"[\s.,!~;:…—–\-]+", "", re.sub(_ACK_STRIP_RE, " ", text)) == ""
-
-_HARD_RE = (
-    r"(?:\b(?:prove|closed[- ]form|combinatorial|optimization\s+problem|invariant|counterexample|"
-    r"recurrence|amortized|linearizab\w*|lock[- ]free|wait[- ]free|zero[- ]downtime|"
-    r"multi[- ]region|failover|deadlock|livelock|race\s+condition|memory\s+leak|tail[- ]latency|"
-    r"gc\s+pause|backpressure|interleaving|concurrent|strict\s+(?:json|nested\s+json)|"
-    r"json\s+schema|cross[- ]field|mutual\s+exclusivity|boundary\s+case|"
-    r"overlapping\b.{0,28}\bclauses|retroactive|contradictions?|reconcile\s+all|"
-    r"architecture|theorem|np[- ]hard|formal\s+proof)\b|"
-    r"(?:chứng\s+minh|bất\s+biến|phản\s+ví\s+dụ|khẩu\s+hao|tuần\s+tự\s+hóa|"
-    r"phi\s+khóa|gỡ\s+lỗi|xung\s+đột\s+pháp\s+lý|thẩm\s+định|chồng\s+chéo|"
-    r"bất\s+khả\s+kháng|hồi\s+tố|kiến\s+trúc))"
-)
-
-_MED_RE = (
-    r"(?:\b(?:draft|write)\b.{0,45}\b(?:email|letter|proposal|status|executive|follow[- ]up)\b|"
-    r"\b(?:extract|parse|convert)\b.{0,55}\b(?:json|fields?|keys?|structured|yaml|csv)\b|"
-    r"\b(?:python\s+function|sql\s+query|refactor|helper\s+snippet|type\s+hints|docstring|paginate|"
-    r"input\s+validation|return\s+400|log\s+retry|update\s+the\s+helper|add\s+validation|"
-    r"continuing\s+our|based\s+on\s+the\s+previous|agreed\s+on|revise\s+the|now\s+add|now\s+paginate|"
-    r"endpoint|script|unit\s+test|migration\s+risk)\b|(?:viết\s+email|phản\s+hồi\s+đối\s+tác|"
-    r"giao\s+dịch|dịch\s+vụ|biên\s+dịch|đối\s+soát|phân\s+tích|so\s+sánh|ưu\s+nhược\s+điểm|"
-    r"đề\s+xuất\s+kế\s+hoạch|triển\s+khai|tiêu\s+chí\s+nghiệm\s+thu|rủi\s+ro\s+vận\s+hành|"
-    r"cam\s+kết\s+chất\s+lượng|quy\s+trình|dựa\s+trên\s+các\s+ý|tách\s+hàm|kiểm\s+tra\s+đầu\s+vào|giờ\s+thêm|giờ\s+tách))"
-)
-
-
-def _p_breach(tier: Tier, tok: int, sla_ms: int) -> float:
-    if sla_ms <= 0:
-        return 1.0
-    mu = _LAT_BASE[tier] + _LAT_SLOPE[tier] * tok
-    sigma = _LAT_SIGMA[tier]
-    z = (math.log(sla_ms / mu) + 0.5 * sigma * sigma) / (sigma * _SQRT2)
-    return 0.5 * math.erfc(z)
-
-
-def _posteriors(text: str, tok: int, turns: int, code: bool, is_wrap: bool) -> tuple[float, float, float]:
-    lead = re.split(r"[:'\"“‘]", text[:180], maxsplit=1)[0]
-    if is_wrap and turns <= 2 and not re.search(_HARD_RE, lead):
-        return (0.95, 0.05, 0.0)
-    n_hard = min(3, len(re.findall(_HARD_RE, text)))
-    n_med = min(3, len(re.findall(_MED_RE, text)))
-    s_easy = 0.8 if (tok < 180 and turns <= 2) else (0.7 if (tok >= 550 and turns <= 2 and not code) else -0.3)
-    s_med = 0.7 if (120 <= tok < 550 or (3 <= turns <= 6) or (turns >= 7 and tok < 60 and n_hard == 0)) else 0.0
-    s_hard = 0.6 if ((turns >= 7 and (tok >= 60 or code)) or (tok >= 250 and code)) else (-0.9 if (turns >= 7 and tok < 60 and n_hard == 0 and not code) else (-0.4 if tok < 150 and turns <= 2 else 0.1))
-    s_hard += 2.6 * n_hard
-    s_med += 1.9 * n_med - 0.5 * n_hard
-    s_easy -= (2.6 if n_hard > 0 else 0.0) + (1.8 if n_med > 0 else 0.0)
-    mx = max(s_easy, s_med, s_hard)
-    ex = (math.exp(s_easy - mx), math.exp(s_med - mx), math.exp(s_hard - mx))
-    z = ex[0] + ex[1] + ex[2]
-    return (ex[0] / z, ex[1] / z, ex[2] / z)
+    return re.sub(_PUNCT_WS, "", re.sub(_ACK_STRIP, " ", text)) == ""
 
 
 def route(ctx: RequestContext) -> Tier:
-    raw = ctx.prompt_text
-    tok = ctx.prompt_tokens
-    turns = ctx.history_turns
-    code = ctx.has_code_or_json
-    sla = ctx.sla_max_ms
-    rates = ctx.current_error_rate
+    """Maximize L2-regularized hybrid logistic expected utility."""
+    raw, tok, turns, code = ctx.prompt_text, ctx.prompt_tokens, ctx.history_turns, ctx.has_code_or_json
+    sla, rates = ctx.sla_max_ms, ctx.current_error_rate
+    clipped = raw[:2400]
+    has_body = "\n\n" in clipped
+    inst = clipped.split("\n\n", 1)[0][:900]
+    text = unicodedata.normalize("NFC", inst).lower()
 
-    clipped = raw if len(raw) <= 1800 else raw[:1200] + "\n" + raw[-600:]
-    text = unicodedata.normalize("NFC", clipped).lower().strip()
-    is_wrap = bool(re.search(_WRAP_RE, text[:180]))
-    is_ack = (
-        not code and tok <= 45 and len(raw) <= 220 and "?" not in text and _is_pure_ack(text)
-    )
-    if is_ack and rates.get("cheap", 1.0) <= _ERR_LIMIT and _p_breach("cheap", tok, sla) < 0.25:
+    is_ack = not code and tok <= 45 and len(raw) <= 220 and "?" not in text and _is_pure_ack(text)
+    if is_ack and rates.get("cheap", 1.0) <= _ERR_LIMIT and sla >= 100:
         return "cheap"
+    is_wrap = tok < 210 and bool(re.search(_WRAP_PAT, text)) and not is_ack
+    is_short = tok < 60 or len(text.split()) < 25
+    n_hard = 0 if is_ack else sum(1 for p in _HARD_PATS if re.search(p, text))
+    hard_hit = (not is_wrap) and (n_hard >= 2 if is_short else n_hard >= 1)
+    has_easy = bool(re.search(_EASY_PAT, text))
+    has_med = bool(re.search(_MED_PAT, text)) and not (is_wrap and not re.search(r"\bemail\b", text))
 
-    pe, pm, ph = _posteriors(text, tok, turns, code, is_wrap)
-    q_hats = (
-        pe * _Q_EASY[0] + pm * _Q_MED[0] + ph * _Q_HARD[0],
-        pe * _Q_EASY[1] + pm * _Q_MED[1] + ph * _Q_HARD[1],
-        pe * _Q_EASY[2] + pm * _Q_MED[2] + ph * _Q_HARD[2],
+    is_hard = hard_hit or (turns >= 7 and tok >= 400 and not has_easy)
+    is_med_ht = (not is_ack) and (not is_wrap) and (not is_hard) and turns >= 7 and tok < 60
+    is_easy_long = (not is_ack) and (not is_wrap) and (not is_hard) and has_body and tok >= 450 and has_easy and not has_med
+    is_med = (not is_ack) and (not is_wrap) and (not is_hard) and (not is_med_ht) and (not is_easy_long) and (
+        has_med or (turns >= 3 and not has_easy) or (code and not has_easy and tok >= 100)
     )
+    feats = (1.0, float(is_hard), float(is_med), float(is_med_ht), float(is_ack), float(is_wrap), float(is_easy_long), math.log1p(tok) / 7.0)
+
     best_tier: Tier = "mid"
     best_util = -1e9
-    for idx, tier in enumerate(TIERS):
+    for tier in TIERS:
+        q_hat = _sigmoid(sum(wi * xi for wi, xi in zip(_WEIGHTS[tier], feats)))
+        mu = _LAT_A[tier] + _LAT_B[tier] * tok
+        sigma = _LAT_S[tier]
+        p_breach = 1.0 if sla <= 0 else 0.5 * math.erfc((math.log(sla / mu) + 0.5 * sigma * sigma) / (sigma * _SQRT2))
         err_pen = 3.0 if rates.get(tier, 1.0) > _ERR_LIMIT else 0.0
-        util = q_hats[idx] - 0.3 * _NORM_COST[tier] - 2.0 * _p_breach(tier, tok, sla) - err_pen
+        util = q_hat - 0.3 * _COST[tier] - 2.0 * p_breach - err_pen
         if util > best_util:
-            best_util = util
-            best_tier = tier
+            best_util, best_tier = util, tier
     return best_tier

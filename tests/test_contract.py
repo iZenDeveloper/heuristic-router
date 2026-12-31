@@ -426,6 +426,43 @@ def test_major4_simple_wrappers_not_strong() -> None:
             assert router.route(ctx) != "strong", f"Misrouted wrapper to strong ({user_tier}): {text}"
 
 
+def test_blocker2_short_single_cue_and_pasted_doc_not_strong() -> None:
+    import ast as _ast
+
+    healthy = {"cheap": 0.01, "mid": 0.01, "strong": 0.01}
+    pasted = "Tóm tắt tài liệu này thành 3 ý.\n\n" + ("Báo cáo vận hành định kỳ ổn định. " * 110) + "Diễn tập failover hoàn tất."
+    cases = [
+        ("Deadlock là gì?", 5, 0, False),
+        ("Gợi ý 5 tên quán cà phê phong cách kiến trúc Đông Dương", 14, 0, False),
+        (pasted, 820, 0, False),
+    ]
+    for user_tier in ("free", "paid"):
+        for text, tok, turns, code in cases:
+            ctx = RequestContext(text, tok, turns, code, user_tier, 8000, healthy)
+            assert router.route(ctx) != "strong", f"Misrouted to strong ({user_tier}): {text[:60]}"
+
+    # Ensure overly generic terms are absent from non-docstring regex/code strings.
+    src = (ROOT / "router.py").read_text(encoding="utf-8")
+    tree = _ast.parse(src)
+    module_doc = (
+        tree.body[0].value
+        if tree.body
+        and isinstance(tree.body[0], _ast.Expr)
+        and isinstance(tree.body[0].value, _ast.Constant)
+        else None
+    )
+    code_strings = [
+        node.value
+        for node in _ast.walk(tree)
+        if isinstance(node, _ast.Constant)
+        and isinstance(node.value, str)
+        and node is not module_doc
+    ]
+    joined = unicodedata.normalize("NFC", "\n".join(code_strings)).lower()
+    for banned in ("kiến trúc", "architecture", "concurrent", "thẩm định"):
+        assert banned not in joined, f"Overly generic term '{banned}' found in router.py cues"
+
+
 def test_router_latency_and_large_payload_o1() -> None:
     contexts = _load_dev_contexts()
     t0 = time.perf_counter()
