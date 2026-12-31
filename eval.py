@@ -593,6 +593,64 @@ def filter_mid_baseline(ctx: RequestContext) -> Tier:
     return min(TIERS, key=lambda t: (rates.get(t, 1.0), TIER_RANK[t]))
 
 
+def _sigmoid(x: float) -> float:
+    return 1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, x))))
+
+
+def structure_only_baseline(ctx: RequestContext) -> Tier:
+    """Keyword-free reference baseline using only structural metadata & SLA/errors.
+
+    Ignores prompt_text and user_tier completely to isolate the marginal value
+    of lexical/intent routing over structural features alone.
+    """
+    norm_cost: dict[Tier, float] = {"cheap": 0.031, "mid": 0.219, "strong": 1.0}
+    lat_base: dict[Tier, float] = {"cheap": 200.0, "mid": 555.0, "strong": 1425.0}
+    lat_slope: dict[Tier, float] = {"cheap": 0.05, "mid": 0.11, "strong": 0.24}
+    lat_sigma: dict[Tier, float] = {"cheap": 0.17, "mid": 0.17, "strong": 0.18}
+    sqrt2 = math.sqrt(2.0)
+
+    tok = ctx.prompt_tokens
+    turns = ctx.history_turns
+    code = ctx.has_code_or_json
+    sla = ctx.sla_max_ms
+    rates = ctx.current_error_rate
+
+    # Structural difficulty prior without inspecting text or user_tier.
+    diff = -0.35
+    if turns >= 7:
+        diff += 1.45
+    elif turns >= 3:
+        diff += 0.45
+    if code:
+        diff += 0.60
+    diff += 0.85 * max(0.0, min(tok - 120, 1200) / 1200.0)
+    if tok < 70 and not code and turns < 3:
+        diff -= 1.25
+
+    probs: dict[Tier, float] = {
+        "cheap": _sigmoid(-1.10 - 1.90 * diff),
+        "mid": _sigmoid(1.20 - 1.60 * diff),
+        "strong": _sigmoid(2.70 - 1.15 * diff),
+    }
+
+    best_tier: Tier = "mid"
+    best_util = -1e9
+    for tier in TIERS:
+        if sla <= 0:
+            p_breach = 1.0
+        else:
+            mu = lat_base[tier] + lat_slope[tier] * tok
+            sigma = lat_sigma[tier]
+            z = (math.log(sla / mu) + 0.5 * sigma * sigma) / (sigma * sqrt2)
+            p_breach = 0.5 * math.erfc(z)
+        err_pen = 3.0 if rates.get(tier, 1.0) > ERROR_RATE_THRESHOLD else 0.0
+        util = probs[tier] - 0.3 * norm_cost[tier] - 2.0 * p_breach - err_pen
+        if util > best_util:
+            best_util = util
+            best_tier = tier
+    return best_tier
+
+
 def score_request(
     ctx: RequestContext,
     ground_truth: dict[str, dict[str, float]],
@@ -687,7 +745,11 @@ def evaluate(
     tier_counts: dict[str, int] = {t: 0 for t in TIERS}
     total_score = 0.0
     total_filter_mid_score = 0.0
+    total_filter_mid_cost = 0.0
     diffs_vs_filter_mid: list[float] = []
+    total_struct_score = 0.0
+    total_struct_cost = 0.0
+    diffs_vs_struct: list[float] = []
     total_quality = 0.0
     total_cost = 0.0
     total_strong_cost = 0.0
@@ -700,13 +762,17 @@ def evaluate(
         eval_ctx = RequestContext.from_dict(rec["context"])
         gt = rec["ground_truth"]
         info = score_request(eval_ctx, gt, chosen)
-        fmid_choice = filter_mid_baseline(eval_ctx)
-        fmid_info = score_request(eval_ctx, gt, fmid_choice)
+        fmid_info = score_request(eval_ctx, gt, filter_mid_baseline(eval_ctx))
+        struct_info = score_request(eval_ctx, gt, structure_only_baseline(eval_ctx))
 
         tier_counts[chosen] += 1
         total_score += info["score"]
         total_filter_mid_score += fmid_info["score"]
+        total_filter_mid_cost += fmid_info["cost_usd"]
         diffs_vs_filter_mid.append(info["score"] - fmid_info["score"])
+        total_struct_score += struct_info["score"]
+        total_struct_cost += struct_info["cost_usd"]
+        diffs_vs_struct.append(info["score"] - struct_info["score"])
         total_quality += info["quality"]
         total_cost += info["cost_usd"]
         total_strong_cost += info["strong_cost_usd"]
@@ -779,16 +845,33 @@ def evaluate(
                 [],
             )
 
+    def _paired_ci95(diffs: list[float], mean_diff: float) -> list[float]:
+        if n > 1:
+            var_diff = sum((d - mean_diff) ** 2 for d in diffs) / (n - 1)
+            se_diff = math.sqrt(var_diff / n)
+        else:
+            se_diff = 0.0
+        return [round(mean_diff - 1.96 * se_diff, 6), round(mean_diff + 1.96 * se_diff, 6)]
+
     avg_score = total_score / n
     fmid_avg = total_filter_mid_score / n
-    mean_gain = avg_score - fmid_avg
-    if n > 1:
-        var_diff = sum((d - mean_gain) ** 2 for d in diffs_vs_filter_mid) / (n - 1)
-        se_diff = math.sqrt(var_diff / n)
-    else:
-        se_diff = 0.0
-    ci95_low = mean_gain - 1.96 * se_diff
-    ci95_high = mean_gain + 1.96 * se_diff
+    mean_gain_fmid = avg_score - fmid_avg
+    ci95_fmid = _paired_ci95(diffs_vs_filter_mid, mean_gain_fmid)
+    cost_delta_fmid_pct = (
+        (total_cost - total_filter_mid_cost) / total_filter_mid_cost * 100.0
+        if total_filter_mid_cost > 0
+        else 0.0
+    )
+    cost_ratio_fmid = total_cost / total_filter_mid_cost if total_filter_mid_cost > 0 else 1.0
+
+    struct_avg = total_struct_score / n
+    mean_gain_struct = avg_score - struct_avg
+    ci95_struct = _paired_ci95(diffs_vs_struct, mean_gain_struct)
+    cost_delta_struct_pct = (
+        (total_cost - total_struct_cost) / total_struct_cost * 100.0
+        if total_struct_cost > 0
+        else 0.0
+    )
 
     cost_savings_pct = (
         (1.0 - (total_cost / total_strong_cost)) * 100.0 if total_strong_cost > 0 else 0.0
@@ -800,8 +883,14 @@ def evaluate(
         "loc": loc,
         "avg_score": round(avg_score, 6),
         "filter_mid_baseline_score": round(fmid_avg, 6),
-        "gain_vs_filter_mid": round(mean_gain, 6),
-        "gain_vs_filter_mid_ci95": [round(ci95_low, 6), round(ci95_high, 6)],
+        "gain_vs_filter_mid": round(mean_gain_fmid, 6),
+        "gain_vs_filter_mid_ci95": ci95_fmid,
+        "cost_delta_vs_filter_mid_pct": round(cost_delta_fmid_pct, 2),
+        "cost_ratio_vs_filter_mid": round(cost_ratio_fmid, 4),
+        "structure_only_baseline_score": round(struct_avg, 6),
+        "gain_vs_structure_only": round(mean_gain_struct, 6),
+        "gain_vs_structure_only_ci95": ci95_struct,
+        "cost_delta_vs_structure_only_pct": round(cost_delta_struct_pct, 2),
         "quality_pass_rate": round(total_quality / n, 6),
         "cost_savings_pct": round(cost_savings_pct, 2),
         "tier_dist": {t: round(tier_counts[t] / n * 100.0, 2) for t in TIERS},
@@ -875,13 +964,20 @@ def main() -> None:
         sys.exit(0)
 
     ci_lo, ci_hi = summary["gain_vs_filter_mid_ci95"]
+    s_lo, s_hi = summary["gain_vs_structure_only_ci95"]
     print(f"=== Evaluation Report: split={summary['split']} | router={summary['router']} ===")
     print(f"  Records             : {summary['n_records']}")
     print(f"  Router LOC          : {summary['loc']} / {MAX_LOC}")
     print(f"  Avg Score           : {summary['avg_score']:.4f}")
     print(
         f"  Filter-Mid Baseline : {summary['filter_mid_baseline_score']:.4f} | "
-        f"Gain: {summary['gain_vs_filter_mid']:+.4f} (95% CI: [{ci_lo:+.4f}, {ci_hi:+.4f}])"
+        f"Gain: {summary['gain_vs_filter_mid']:+.4f} (95% CI: [{ci_lo:+.4f}, {ci_hi:+.4f}]) | "
+        f"Cost: {summary['cost_delta_vs_filter_mid_pct']:+.2f}% ({summary['cost_ratio_vs_filter_mid']:.2f}x)"
+    )
+    print(
+        f"  Struct-Only Baseline: {summary['structure_only_baseline_score']:.4f} | "
+        f"Gain: {summary['gain_vs_structure_only']:+.4f} (95% CI: [{s_lo:+.4f}, {s_hi:+.4f}]) | "
+        f"Cost: {summary['cost_delta_vs_structure_only_pct']:+.2f}%"
     )
     print(f"  Quality Pass Rate   : {summary['quality_pass_rate'] * 100:.2f}%")
     print(f"  Cost Savings        : {summary['cost_savings_pct']:.2f}% vs always-strong")

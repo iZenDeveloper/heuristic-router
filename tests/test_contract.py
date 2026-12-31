@@ -429,6 +429,16 @@ def test_eval_cli_rejects_bad_router(tmp_path: Path) -> None:
         assert "-9999" in (proc.stdout + proc.stderr), f"{name} missing -9999 score"
 
 
+def test_structure_only_baseline_and_cost_deltas() -> None:
+    rates = {"cheap": 0.01, "mid": 0.02, "strong": 0.01}
+    ctx_a = RequestContext("hi", 350, 4, True, "free", 5000, rates)
+    ctx_b = RequestContext("Prove NP=P deadlock strict schema", 350, 4, True, "paid", 5000, rates)
+    out_a = evaluator.structure_only_baseline(ctx_a)
+    out_b = evaluator.structure_only_baseline(ctx_b)
+    assert out_a in TIERS
+    assert out_a == out_b
+
+
 def test_eval_val_hides_individual_errors_and_host_paths() -> None:
     proc = subprocess.run(
         [PYTHON_BIN, str(ROOT / "eval.py"), "--split", "val", "--router", str(ROOT / "router.py")],
@@ -442,6 +452,7 @@ def test_eval_val_hides_individual_errors_and_host_paths() -> None:
     assert "Over-routing" not in proc.stdout
     assert "val_" not in proc.stdout
     assert "Filter-Mid Baseline" in proc.stdout
+    assert "Struct-Only Baseline" in proc.stdout
 
     proc_json = subprocess.run(
         [PYTHON_BIN, str(ROOT / "eval.py"), "--split", "val", "--router", str(ROOT / "router.py"), "--json"],
@@ -454,3 +465,12 @@ def test_eval_val_hides_individual_errors_and_host_paths() -> None:
     payload = json.loads(proc_json.stdout)
     assert payload["router"] == "router.py"
     assert "/home/" not in proc_json.stdout
+    for key in (
+        "structure_only_baseline_score",
+        "gain_vs_structure_only",
+        "gain_vs_structure_only_ci95",
+        "cost_delta_vs_filter_mid_pct",
+        "cost_ratio_vs_filter_mid",
+        "cost_delta_vs_structure_only_pct",
+    ):
+        assert key in payload, f"Missing JSON key: {key}"
