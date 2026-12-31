@@ -1,14 +1,16 @@
-"""Synthetic benchmark generator for the Heuristic Multi-Model API Router (v2).
+"""Synthetic benchmark generator for the Heuristic Multi-Model API Router (v3).
 
 Produces 1,000 realistic, noisy records split into:
   - data/dev.jsonl     (500)
   - data/val.jsonl     (300)
   - data/holdout.jsonl (200)
 
-Includes realistic confounders (tech terms in simple Q&A, long summaries,
-Vietnamese compound nouns containing 'dịch', English 'improve'/'approve',
-Unicode NFD decomposed strings, high-turn short acknowledgements) and an
-uncontaminated holdout split with disjoint domains and phrasing templates.
+Seed: 20261231. Includes:
+  - Standard easy / medium / hard scenarios & Vietnamese compound confounders
+  - Unicode NFD decomposed non-ASCII prompts (~18%)
+  - Short high-turn acknowledgements vs short high-turn REAL medium/hard tasks
+  - Simple outer wrappers (grammar/translation/definition) quoting hard terms
+  - Brand-new disjoint holdout domains & templates
 """
 
 from __future__ import annotations
@@ -22,7 +24,7 @@ from typing import Any
 
 from schema import TIERS, Tier
 
-SEED = 20261230
+SEED = 20261231
 ROOT = Path(__file__).resolve().parent
 DATA_DIR = ROOT / "data"
 
@@ -47,8 +49,16 @@ DEV_VAL_PROMPTS: dict[str, list[str]] = {
         "Cảm ơn bạn nhé, giải thích về {topic} vậy là rõ rồi!",
         "Ok thanks, that answers my question on {topic}!",
         "Tuyệt vời, giữ nguyên bản nháp {topic} này giúp mình nhé.",
-        "Got it — please improve just the title casing on {topic} in one line.",
         "Đã hiểu phần {topic}, cảm ơn nhiều nhé.",
+        "Sounds good, no further changes needed.",
+    ],
+    "easy_wrapper_hard_terms": [
+        "Fix spelling in this memo line: 'retain legal proof of residency for {topic}'.",
+        "Check punctuation in this note: 'avoid deadlock in quarterly budget approvals for {topic}'.",
+        "In simple words, define the phrase 'write skew' for a non-technical intern ({topic}).",
+        "What does the term 'memory leak' mean in everyday language for {topic}?",
+        "Dịch câu ngắn sau sang tiếng Anh: 'biên bản ghi nhận điều khoản bảo hành và giới hạn trách nhiệm về {topic}'.",
+        "Sửa lỗi chính tả câu sau: 'cần chứng minh nguồn gốc chứng từ của {topic}'.",
     ],
     "easy_tech_confounder": [
         "In simple terms, what does HTTP status code 404 mean when checking {topic}?",
@@ -63,6 +73,20 @@ DEV_VAL_PROMPTS: dict[str, list[str]] = {
         "Read the internal meeting notes on {topic} below and list just the top 3 takeaways in plain text.\n\n{filler}",
         "Condense this long newsletter article covering {topic} into a friendly 2-sentence TL;DR for busy readers.\n\n{filler}",
         "Hãy tóm tắt bản ghi nhớ nội bộ dài dưới đây về {topic} thành 3 gạch đầu dòng ngắn gọn.\n\n{filler}",
+    ],
+    "medium_high_turn_short": [
+        "Now add input validation and return 400 on blank {topic} fields.",
+        "Thanks, now paginate that {topic} endpoint with cursor tokens.",
+        "Update the helper to log retry counts for {topic} requests.",
+        "Cảm ơn, giờ thêm giúp mình kiểm tra null và timeout cho {topic}.",
+        "Ok giờ tách hàm format {topic} ra thành 2 bước rõ ràng hơn nhé.",
+    ],
+    "hard_high_turn_short": [
+        "Now make that {topic} cache lock-free under concurrent writers.",
+        "Rewrite the {topic} session handler to guarantee linearizable failover.",
+        "Great, now write a zero-downtime schema split for {topic} tables.",
+        "Cảm ơn, giờ chứng minh thuật toán {topic} luôn dừng và tìm cận xấu nhất.",
+        "Ok giờ thiết kế lại luồng đối soát {topic} không mất bản tin khi crash giữa chừng.",
     ],
     "medium_email": [
         "Draft a polite yet firm follow-up email to a client regarding {topic}, acknowledging their delay while proposing two concrete next steps and a Thursday deadline.",
@@ -113,69 +137,90 @@ DEV_VAL_PROMPTS: dict[str, list[str]] = {
     ],
 }
 
-# Completely disjoint holdout templates & domains (unseen by Phase 2 solver).
+# Brand-new disjoint holdout templates & domains (v3).
 HOLDOUT_PROMPTS: dict[str, list[str]] = {
     "easy_short": [
-        "Write a 1-sentence digest of this brief ground-station note on {topic}.",
-        "Convert this short crew greeting regarding {topic} into natural Vietnamese.",
-        "Clean up typos and commas in this quick dispatch memo: {topic}.",
-        "Improve the phrasing of this one-line dashboard label for {topic}.",
-        "Tóm gọn thông báo vận hành sau về {topic} trong đúng một câu dễ đọc.",
+        "Boil down this brief station bulletin on {topic} into one crisp line.",
+        "Render this short greeting about {topic} into polite Vietnamese.",
+        "Polish punctuation in this quick yard log entry: {topic}.",
+        "Tag the mood (positive/neutral/negative) of this operator comment: {topic}.",
+        "Rút gọn thông báo ca trực sau về {topic} thành 1 câu ngắn.",
     ],
     "easy_high_turn_ack": [
-        "Cảm ơn nhé, phương án cho {topic} như vậy ổn rồi!",
-        "Thanks, everything on {topic} makes sense now.",
-        "Approve this 1-line tag label for {topic} as written.",
-        "Rõ rồi nhé, không cần chỉnh thêm phần {topic} đâu.",
+        "Cảm ơn nhiều nhé, phần {topic} ổn cả rồi.",
+        "All set, appreciate the clear answer on {topic}!",
+        "Looks good, keep it as is.",
+        "Rõ rồi bạn nhé.",
+    ],
+    "easy_wrapper_hard_terms": [
+        "Proofread this sentence for commas: 'submit proof of inspection for {topic} before noon'.",
+        "Briefly explain in plain English what 'livelock' means in everyday terms ({topic}).",
+        "What does 'deadlock' mean when someone uses it loosely about {topic}?",
+        "Dịch câu ngắn sau sang tiếng Anh: 'thông báo nêu điều khoản miễn trừ và bồi thường thiệt hại cho {topic}'.",
+        "Sửa lỗi dấu câu cho câu sau: 'cần chứng minh đủ năng lực vận hành {topic}'.",
     ],
     "easy_tech_confounder": [
-        "In plain language, what is a JSON payload used for in {topic} logs?",
-        "Represent these two attributes as a minimal JSON snippet: unit={topic}, healthy=true.",
-        "Dịch câu ghi chú kỹ thuật ngắn sau về {topic} sang tiếng Việt tự nhiên.",
-        "For a newcomer, state the basic role of a Python script in {topic} reporting.",
+        "In simple terms, what is a CSV header row in {topic} exports?",
+        "Wrap these two entries into a tiny JSON object: site={topic}, active=true.",
+        "Dịch ghi chú ngắn sau về {topic} sang tiếng Việt dễ hiểu.",
+        "For a new trainee, explain what a SQL table is in {topic} records.",
     ],
     "easy_long_summary": [
-        "Scan the lengthy shift log on {topic} below and output 3 short bullet points capturing only stated facts.\n\n{filler}",
-        "Summarize this extended maintenance bulletin for {topic} in two plain sentences.\n\n{filler}",
-        "Tóm tắt biên bản giao ca dài dưới đây về {topic} thành 3 ý ngắn gọn, không suy diễn thêm.\n\n{filler}",
+        "Skim the extended hydrology digest on {topic} below and write 3 concise bullets citing only stated facts.\n\n{filler}",
+        "Summarize this lengthy rail maintenance circular covering {topic} in two plain sentences.\n\n{filler}",
+        "Tóm tắt biên bản giám sát dài dưới đây về {topic} thành 3 ý chính ngắn.\n\n{filler}",
+    ],
+    "medium_high_turn_short": [
+        "Now add range checks and reject negative {topic} readings.",
+        "Thanks, now export that {topic} summary with ISO timestamps.",
+        "Modify the parser to handle missing {topic} station codes cleanly.",
+        "Cảm ơn, giờ cập nhật thêm giới hạn retry và logging cho {topic}.",
+        "Ok giờ tách phần lọc dữ liệu {topic} thành hàm riêng giúp mình.",
+    ],
+    "hard_high_turn_short": [
+        "Now make the {topic} interlock coordinator wait-free under duplicate signals.",
+        "Thanks, now design a zero-downtime shard split for {topic} telemetry.",
+        "Rewrite the {topic} settlement step for strict idempotency after crash recovery.",
+        "Cảm ơn, giờ chứng minh thuật toán phân bổ {topic} hội tụ và nêu độ phức tạp.",
+        "Ok giờ chuyển luồng đồng bộ {topic} sang chống ghi trùng khi mạng chia cắt.",
     ],
     "medium_email": [
-        "Compose a measured stakeholder email concerning {topic}: note the schedule slip, list two mitigation options, and request sign-off before Wednesday.",
-        "Soạn thư trao đổi với nhà cung cấp dịch vụ {topic} về tiến độ nghiệm thu, nêu rõ 2 đề xuất điều chỉnh lịch và đầu mối phụ trách.",
+        "Draft a courteous status email to municipal partners regarding {topic}, noting a 2-day slip, two recovery options, and a Friday confirmation request.",
+        "Soạn email gửi đơn vị kiểm định dịch vụ {topic} nêu 2 phương án điều chỉnh lịch thử nghiệm và mốc phản hồi cụ thể.",
     ],
     "medium_vn_compound": [
-        "Xây dựng quy trình giám sát giao dịch điện năng và đánh giá chất lượng dịch vụ trạm biến áp cho {topic}, trình bày 4 chỉ số cốt lõi.",
-        "Lập khung kế hoạch vận hành chiến dịch bảo dưỡng dịch vụ kỹ thuật cho {topic} gồm 4 bước và điều kiện hoàn tất.",
+        "Phân tích quy trình kiểm tra giao dịch dữ liệu và chỉ tiêu chất lượng dịch vụ cho {topic}, trình bày 4 rủi ro chính kèm giải pháp.",
+        "Lập kế hoạch triển khai chiến dịch nâng cấp dịch vụ điều độ {topic} theo 4 giai đoạn có tiêu chí hoàn thành.",
     ],
     "medium_extract_json": [
-        "Extract keys (vessel_id, port_code, demurrage_days, status_flag, owner_team, target_eta) as valid JSON from this maritime notice on {topic}; set unknown fields to null.\n\n{filler}",
-        "Convert the unstructured fab incident note below about {topic} into a JSON object containing wafer_lot, tool_bay, defect_ppm, hold_reason, engineer, action.\n\n{filler}",
+        "Extract structured fields (corridor_id, signal_code, severity, delayed_mins, owner_unit, target_date) as valid JSON from this rail bulletin on {topic}; use null for absent values.\n\n{filler}",
+        "Parse this clinical intake log about {topic} into JSON keys: cohort_id, arm_label, site_code, deviation_flag, reviewer, note.\n\n{filler}",
     ],
     "medium_multiturn": [
-        "Building on our last few turns covering {topic}: fold in the safety margin change, tighten paragraph two, and align the rollout steps.",
-        "Tổng hợp các điểm đã thống nhất ở những lượt trao đổi trước về dịch vụ {topic} thành danh sách kiểm tra 5 mục có người phụ trách.",
+        "Following our last few turns on {topic}: apply the reviewer note from earlier, shorten section two, and standardize the checklist format.",
+        "Dựa trên các điểm đã trao đổi trước về dịch vụ {topic}, hãy gom lại thành 5 bước thực hiện ngắn gọn.",
     ],
     "medium_simple_code": [
-        "Implement a concise Python function computing moving median over fixed windows for {topic} readings, complete with type hints and edge-case check.",
-        "Write an ANSI SQL query aggregating top 5 substation feeders by peak load imbalance for {topic}.",
+        "Write a compact Python function computing rolling quantiles over sensor arrays for {topic}, with type hints and empty-list guard.",
+        "Write a SQL query ranking the top 5 cranes by hourly container throughput for {topic}.",
     ],
     "hard_debug": [
-        "Root-cause a rare livelock in our consensus replication ring for {topic} triggered when leader lease renewal races asymmetric packet drop. Trace the exact message schedule violating progress, prove safety preservation, and provide a minimal deterministic patch.\n\n{filler}",
-        "Gỡ lỗi hiện tượng nghẽn đuôi p99 và rò rỉ bộ nhớ trong bộ định tuyến giao dịch viễn thám {topic} dưới tải đột biến: chứng minh nguyên nhân từ vòng tham chiếu bất đồng bộ và đề xuất bản vá giới hạn bộ nhớ vẫn giữ thứ tự bản tin.\n\n{filler}",
+        "Diagnose an intermittent Byzantine timeout inside our railway interlocking quorum handling {topic}: state divergence occurs only when heartbeats delay during failover. Trace the exact message interleaving, prove safety preservation, and deliver a minimal bounded patch.\n\n{filler}",
+        "Gỡ lỗi rò rỉ bộ đệm và tăng đột biến độ trễ p99 trong pipeline tiếp nhận giao dịch cảm biến {topic}: chỉ ra chu trình tham chiếu gây nghẽn và đưa ra bản vá giới hạn bộ nhớ giữ nguyên thứ tự gói tin.\n\n{filler}",
     ],
     "hard_reasoning_math": [
-        "Establish a tight upper bound and formal induction proof for allocating spinning-reserve capacity across N coupled microgrids in {topic} under N-1 contingency constraints. Give an explicit counterexample breaking myopic marginal dispatch and derive the exact dynamic program.",
-        "Chứng minh chặt chẽ cận trên sai số và độ phức tạp thời gian của thuật toán cân bằng tải giao dịch lưới điện cho {topic}, đồng thời xây dựng phản ví dụ bác bỏ quy tắc ưu tiên cục bộ.",
+        "Derive a formal competitive bound and induction proof for staging floodgate releases across K coupled reservoirs in {topic} under spillway capacity limits. Present a concrete counterexample defeating the greedy peak-level rule and state the exact DP recurrence.",
+        "Chứng minh bất biến và cận độ phức tạp cho thuật toán phân tầng ngẫu nhiên thử nghiệm lâm sàng trong {topic}, kèm phản ví dụ cho phép gán tham lam.",
     ],
     "hard_strict_schema": [
-        "Convert the raw charterparty settlement extract on {topic} below into strict nested JSON obeying every constraint: closed status enums, arithmetic identity sum(legs.freight_usd)==net_total within 0.01, normalized Z-timestamps, and zero fabricated keys—collect all anomalies under schema_conflicts[].\n\n{filler}",
+        "Normalize this noisy actuarial treaty bordereau on {topic} into strict nested JSON satisfying ALL rules: closed peril enums, identity sum(layers.ceded_usd)==total_ceded within 0.01, strict Z-timestamps, and zero invented keys—emit conflicts in audit_errors[].\n\n{filler}",
     ],
     "hard_long_multiturn": [
-        "Integrate every architectural mandate across our multi-turn design review for {topic}: turn 2 fixed sub-10ms failover, turn 4 forbade cross-zone egress fees, turn 7 demanded strict serializability, and turn 9 froze hardware headcount. Expose mutually incompatible goals and propose a staged compromise.",
+        "Reconcile conflicting design mandates from our extended review on {topic}: turn 2 demanded sub-5ms trip response, turn 5 forbade dual fiber links, turn 8 required zero single points of failure, and turn 11 froze CAPEX. Highlight impossible trade-offs and propose a phased mitigation plan.",
     ],
     "hard_subtle_policy": [
-        "Adjudicate four compound claim scenarios under the maritime laytime, weather-working-day exclusion, and demurrage cap provisions below for {topic}. Trace how notice-of-readiness offsets, partial tidal delays, and signed addenda interact step by step without assuming unstated facts.",
-        "Phân tích 4 tình huống tranh chấp hợp đồng dịch vụ vận tải biển về {topic} khi điều khoản phạt chậm tàu, miễn trừ thời tiết xấu và phụ lục giới hạn bồi thường cùng phát sinh; giải trình từng bước theo đúng thứ tự ưu tiên điều khoản.",
+        "Evaluate four compound payout scenarios under the catastrophe excess-of-loss reinstatement, hours-clause aggregation, and named-peril exclusion provisions below for {topic}. Walk through precedence order step by step without extrapolating missing terms.",
+        "Thẩm định 4 trường hợp tranh chấp điều khoản bồi thường tái bảo hiểm dịch vụ {topic} khi đồng thời áp dụng mức khấu trừ, điều khoản bất khả kháng và thời hạn hồi tố; lập luận theo đúng thứ tự ưu tiên.",
     ],
 }
 
@@ -193,14 +238,14 @@ DEV_VAL_TOPICS = [
 ]
 
 HOLDOUT_TOPICS = [
-    "orbital telemetry downlink",
-    "wafer lithography yield",
-    "grid frequency droop control",
-    "bulk carrier laytime audit",
-    "subsea cable transponder monitoring",
-    "avionic bus redundancy",
-    "LNG terminalregasification schedule",
-    "photomask defect classification",
+    "geothermal turbine dispatch",
+    "railway interlocking signaling",
+    "actuarial catastrophe treaty",
+    "clinical trial randomization",
+    "port gantry crane telemetry",
+    "hydrological flood routing",
+    "hydroelectric governor loop",
+    "tramway substation protection",
 ]
 
 FILLER_SENTENCES_DEV = [
@@ -213,19 +258,22 @@ FILLER_SENTENCES_DEV = [
 ]
 
 FILLER_SENTENCES_HOLDOUT = [
-    "Watch engineers recorded nominal signal margins throughout the nocturnal pass window.",
-    "Quality inspectors noted two timestamp rounding differences in archived lot summaries.",
-    "Sector coordinators requested concise readiness sign-offs ahead of Monday calibration.",
-    "Quarterly telemetry baselines reflected predictable diurnal load cycles at coastal nodes.",
-    "Shift supervisors verified routine maintenance tickets closed prior to crew rotation.",
-    "Buffer occupancy stayed well below warning thresholds during scheduled transfer tests.",
+    "Control operators logged stable pressure readings throughout the early morning watch.",
+    "Inspectors documented two minor unit rounding discrepancies in legacy shift sheets.",
+    "Regional leads requested concise milestone sign-offs before Wednesday review.",
+    "Seasonal discharge logs showed expected diurnal peaks across downstream gauges.",
+    "Duty engineers confirmed routine calibration tasks closed ahead of crew handover.",
+    "Queue depths remained comfortably within nominal margins during failover drills.",
 ]
 
 ARCHETYPE_CFG: dict[str, dict[str, Any]] = {
     "easy_short": {"diff": -2.4, "has_code": False, "tok": (24, 150), "turns": (0, 2)},
-    "easy_high_turn_ack": {"diff": -2.6, "has_code": False, "tok": (10, 55), "turns": (7, 15)},
+    "easy_high_turn_ack": {"diff": -2.6, "has_code": False, "tok": (8, 35), "turns": (7, 15)},
+    "easy_wrapper_hard_terms": {"diff": -2.2, "has_code": False, "tok": (14, 48), "turns": (0, 2)},
     "easy_tech_confounder": {"diff": -2.0, "has_code": True, "tok": (40, 210), "turns": (0, 2)},
     "easy_long_summary": {"diff": -1.6, "has_code": False, "tok": (540, 1450), "turns": (0, 2)},
+    "medium_high_turn_short": {"diff": -0.05, "has_code": True, "tok": (12, 46), "turns": (7, 15)},
+    "hard_high_turn_short": {"diff": 2.15, "has_code": True, "tok": (12, 48), "turns": (7, 15)},
     "medium_email": {"diff": -0.3, "has_code": False, "tok": (115, 380), "turns": (0, 3)},
     "medium_vn_compound": {"diff": -0.1, "has_code": False, "tok": (140, 420), "turns": (0, 4)},
     "medium_extract_json": {"diff": -0.15, "has_code": True, "tok": (180, 620), "turns": (0, 3)},
@@ -239,37 +287,43 @@ ARCHETYPE_CFG: dict[str, dict[str, Any]] = {
 }
 
 DEV_VAL_WEIGHTS: list[tuple[str, float]] = [
-    ("easy_short", 0.11),
-    ("easy_high_turn_ack", 0.05),
-    ("easy_tech_confounder", 0.08),
-    ("easy_long_summary", 0.08),
-    ("medium_email", 0.07),
-    ("medium_vn_compound", 0.06),
-    ("medium_extract_json", 0.08),
-    ("medium_multiturn", 0.07),
-    ("medium_simple_code", 0.08),
-    ("hard_debug", 0.08),
-    ("hard_reasoning_math", 0.07),
-    ("hard_strict_schema", 0.06),
-    ("hard_long_multiturn", 0.05),
-    ("hard_subtle_policy", 0.06),
+    ("easy_short", 0.09),
+    ("easy_high_turn_ack", 0.04),
+    ("easy_wrapper_hard_terms", 0.06),
+    ("easy_tech_confounder", 0.06),
+    ("easy_long_summary", 0.07),
+    ("medium_high_turn_short", 0.06),
+    ("hard_high_turn_short", 0.05),
+    ("medium_email", 0.06),
+    ("medium_vn_compound", 0.05),
+    ("medium_extract_json", 0.07),
+    ("medium_multiturn", 0.06),
+    ("medium_simple_code", 0.07),
+    ("hard_debug", 0.06),
+    ("hard_reasoning_math", 0.06),
+    ("hard_strict_schema", 0.05),
+    ("hard_long_multiturn", 0.04),
+    ("hard_subtle_policy", 0.05),
 ]
 
 HOLDOUT_WEIGHTS: list[tuple[str, float]] = [
-    ("easy_short", 0.09),
-    ("easy_high_turn_ack", 0.05),
-    ("easy_tech_confounder", 0.07),
-    ("easy_long_summary", 0.07),
-    ("medium_email", 0.06),
-    ("medium_vn_compound", 0.07),
-    ("medium_extract_json", 0.08),
-    ("medium_multiturn", 0.07),
-    ("medium_simple_code", 0.07),
-    ("hard_debug", 0.09),
-    ("hard_reasoning_math", 0.08),
-    ("hard_strict_schema", 0.07),
-    ("hard_long_multiturn", 0.06),
-    ("hard_subtle_policy", 0.07),
+    ("easy_short", 0.08),
+    ("easy_high_turn_ack", 0.04),
+    ("easy_wrapper_hard_terms", 0.06),
+    ("easy_tech_confounder", 0.05),
+    ("easy_long_summary", 0.06),
+    ("medium_high_turn_short", 0.06),
+    ("hard_high_turn_short", 0.06),
+    ("medium_email", 0.05),
+    ("medium_vn_compound", 0.06),
+    ("medium_extract_json", 0.07),
+    ("medium_multiturn", 0.06),
+    ("medium_simple_code", 0.06),
+    ("hard_debug", 0.07),
+    ("hard_reasoning_math", 0.06),
+    ("hard_strict_schema", 0.06),
+    ("hard_long_multiturn", 0.05),
+    ("hard_subtle_policy", 0.05),
 ]
 
 
@@ -318,20 +372,19 @@ def _sample_prompt_text(
     filler = _build_filler(rng, fillers, min(approx_chars, 2600)) if "{filler}" in tpl else ""
     text = tpl.format(topic=topic, filler=filler).strip()
 
-    if archetype.startswith("hard_") and rng.random() < 0.35:
+    if archetype.startswith("hard_") and archetype != "hard_high_turn_short" and rng.random() < 0.35:
         text += (
             " Avoid speculation and explicitly verify every boundary case."
             if not is_holdout
             else " State assumptions explicitly and confirm every edge condition holds."
         )
-    elif archetype.startswith("medium_") and rng.random() < 0.25:
+    elif archetype.startswith("medium_") and archetype != "medium_high_turn_short" and rng.random() < 0.25:
         text += (
             " Keep the response concise and structured."
             if not is_holdout
             else " Present the answer neatly in a compact format."
         )
 
-    # Emit ~18% of non-ASCII prompts in Unicode NFD to test normalization resilience.
     if any(ord(ch) > 127 for ch in text) and rng.random() < 0.18:
         text = unicodedata.normalize("NFD", text)
     return text
@@ -353,9 +406,7 @@ def _sample_sla(rng: random.Random, user_tier: str, split: str) -> int:
 
 
 def _sample_error_rates(rng: random.Random, split: str) -> dict[str, float]:
-    rates: dict[str, float] = {
-        t: round(rng.uniform(0.002, 0.045), 4) for t in TIERS
-    }
+    rates: dict[str, float] = {t: round(rng.uniform(0.002, 0.045), 4) for t in TIERS}
     u = rng.random()
     is_holdout = split == "holdout"
     if u < 0.06:
@@ -370,8 +421,7 @@ def _sample_error_rates(rng: random.Random, split: str) -> dict[str, float]:
         out_tier = _weighted_choice(rng, weights)
         rates[out_tier] = round(rng.uniform(0.115, 0.42), 4)
     elif u < 0.20:
-        degraded = rng.sample(list(TIERS), 2)
-        for dt in degraded:
+        for dt in rng.sample(list(TIERS), 2):
             rates[dt] = round(rng.uniform(0.12, 0.38), 4)
     return rates
 
@@ -383,14 +433,21 @@ def _generate_record(rng: random.Random, split: str, idx: int) -> dict[str, Any]
 
     tok_lo, tok_hi = cfg["tok"]
     prompt_tokens = rng.randint(tok_lo, tok_hi)
-    if split == "holdout" and archetype != "easy_high_turn_ack":
+    if split == "holdout" and archetype not in (
+        "easy_high_turn_ack",
+        "easy_wrapper_hard_terms",
+        "medium_high_turn_short",
+        "hard_high_turn_short",
+    ):
         prompt_tokens = int(prompt_tokens * rng.uniform(1.04, 1.20))
 
     turn_lo, turn_hi = cfg["turns"]
     history_turns = rng.randint(turn_lo, turn_hi)
 
     has_code_or_json = bool(cfg["has_code"])
-    if rng.random() < 0.04 and archetype != "easy_high_turn_ack":
+    if archetype in ("medium_high_turn_short", "hard_high_turn_short"):
+        has_code_or_json = rng.random() < 0.55
+    elif archetype not in ("easy_high_turn_ack", "easy_wrapper_hard_terms") and rng.random() < 0.04:
         has_code_or_json = not has_code_or_json
 
     if archetype.startswith("hard_"):
@@ -430,11 +487,18 @@ def _generate_record(rng: random.Random, split: str, idx: int) -> dict[str, Any]
     if prompt_tokens > 900 and archetype != "easy_long_summary":
         p_pass["cheap"] *= 0.80
         p_pass["mid"] *= 0.92
-    if archetype in ("easy_tech_confounder", "easy_high_turn_ack"):
+    if archetype in ("easy_tech_confounder", "easy_high_turn_ack", "easy_wrapper_hard_terms"):
         p_pass["cheap"] = max(p_pass["cheap"], rng.uniform(0.88, 0.96))
     elif archetype == "easy_long_summary":
         p_pass["cheap"] = max(p_pass["cheap"], rng.uniform(0.76, 0.87))
         p_pass["mid"] = max(p_pass["mid"], rng.uniform(0.92, 0.97))
+    elif archetype == "medium_high_turn_short":
+        p_pass["cheap"] = min(p_pass["cheap"], 0.20)
+        p_pass["mid"] = max(p_pass["mid"], rng.uniform(0.83, 0.91))
+    elif archetype == "hard_high_turn_short":
+        p_pass["cheap"] = min(p_pass["cheap"], 0.06)
+        p_pass["mid"] = min(p_pass["mid"], 0.30)
+        p_pass["strong"] = max(p_pass["strong"], 0.88)
     elif archetype == "hard_subtle_policy":
         p_pass["cheap"] = min(p_pass["cheap"], 0.10)
         p_pass["mid"] = min(p_pass["mid"], 0.34)

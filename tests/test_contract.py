@@ -341,6 +341,22 @@ def test_unicode_normalization_and_linguistic_invariants() -> None:
     assert router.route(ctx_ack) != "strong"
 
 
+def test_blocker1_short_high_turn_real_tasks() -> None:
+    healthy = {"cheap": 0.01, "mid": 0.01, "strong": 0.01}
+    non_cheap_cases = [
+        ("Rewrite the auth middleware to support key rotation", 12, 8, True),
+        ("Now make it handle concurrent writers without losing updates", 12, 10, False),
+        ("Got it. Prove the algorithm terminates and derive its worst-case bound", 18, 3, False),
+        ("Cảm ơn, giờ viết giúp mình migration tách bảng users thành 3 bảng, không downtime", 30, 4, False),
+    ]
+    for user_tier in ("free", "paid"):
+        for text, tok, turns, code in non_cheap_cases:
+            ctx = RequestContext(text, tok, turns, code, user_tier, 8000, healthy)
+            assert router.route(ctx) != "cheap", f"Misrouted to cheap ({user_tier}): {text}"
+        ack_ctx = RequestContext("cảm ơn nhé", 10, 7, False, user_tier, 8000, healthy)
+        assert router.route(ack_ctx) == "cheap", f"Pure ack not routed to cheap ({user_tier})"
+
+
 def test_router_latency_and_large_payload_o1() -> None:
     contexts = _load_dev_contexts()
     t0 = time.perf_counter()

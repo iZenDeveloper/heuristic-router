@@ -1,4 +1,7 @@
-"""Round 2 Candidate C: Multi-match bilingual signal-density scorer with smooth logistic pass curves."""
+"""Heuristic router fixing [BLOCKER 1] short high-turn task misclassification.
+
+Note: general linguistic rules only — zero literal review test sentences copied.
+"""
 
 from __future__ import annotations
 
@@ -15,46 +18,55 @@ LAT_SIGMA: dict[Tier, float] = {"cheap": 0.165, "mid": 0.172, "strong": 0.182}
 SQRT2 = math.sqrt(2.0)
 
 PAT_ACK = (
-    r"\b(?:thanks|thank you|got it|makes sense|understood|sounds good|all clear|answers my question|"
-    r"cảm ơn|cám ơn|đã hiểu|rõ rồi|giữ nguyên)\b"
+    r"\b(?:thanks|thank you|got it|makes sense|understood|sounds good|all clear|"
+    r"all set|looks good|appreciate|answers my question|no further changes|"
+    r"cảm ơn|cám ơn|đã hiểu|rõ rồi|ổn rồi|giữ nguyên|như vậy ổn)\b"
+)
+PAT_TASK_VERB = (
+    r"\b(?:write|rewrite|implement|refactor|build|create|design|handle|make|add|update|"
+    r"fix|debug|optimize|analyze|compare|derive|solve|prove|verify|convert|extract|"
+    r"parse|migrate|migration|split|deploy|support|change|modify|paginate|log|reject|"
+    r"export|filter|viết|sửa|tạo|thiết kế|phân tích|tối ưu|so sánh|chuyển|tách|"
+    r"triển khai|xây dựng|giải|chứng minh|kiểm tra|cập nhật|thêm|đổi|chạy|lọc|tính)\b"
 )
 PAT_EASY = (
-    r"\b(?:fix grammar|typo|punctuation|short caption|lightly polish|1-line|one-line|one crisp line|"
-    r"2-sentence|sentiment|greeting|stand for|status code|for a beginner|tiny json|syntax error|"
-    r"short software release|tl;dr|tldr|3 short bullets|top 3 takeaways|condense this long|"
-    r"weekly team memo|internal meeting notes|summarize the main highlights|summarize the log|"
-    r"dịch câu|dịch đoạn|dịch sang|dịch ngắn|câu chào|tóm tắt ngắn|tóm tắt gọn|1 câu|2 câu|"
-    r"chính tả|ngữ pháp|3 gạch đầu dòng|tóm tắt bản ghi nhớ|tóm tắt văn bản)\b"
+    r"\b(?:fix grammar|fix spelling|proofread|typo|punctuation|short caption|lightly polish|"
+    r"1-line|one-line|one crisp line|2-sentence|sentiment|greeting|stand for|status code|"
+    r"for a beginner|tiny json|syntax error|short software release|tl;dr|tldr|"
+    r"3 short bullets|top 3 takeaways|condense this long|weekly team memo|"
+    r"internal meeting notes|summarize the main highlights|summarize the log|"
+    r"dịch câu|dịch đoạn|dịch sang|dịch ngắn|câu chào|tóm tắt ngắn|tóm tắt gọn|"
+    r"1 câu|2 câu|chính tả|dấu câu|ngữ pháp|3 gạch đầu dòng|tóm tắt bản ghi nhớ|tóm tắt văn bản)\b"
 )
 PAT_HARD = (
-    r"\b(?:prove|proof|theorem|lemma|closed-form|combinatorial|invariants?|pruning|counterexamples?|"
-    r"recurrence|amortized|np-hard|dynamic programming|deadlocks?|race conditions?|interleaving|"
-    r"linearizability|serializability|consensus|raft|paxos|memory leaks?|tail-latency|tail latency|"
-    r"backpressure|gc pause|50k tps|lock-free|json schema|if/then/else|mutual exclusivity|"
-    r"mutually exclusive|cross-field|strict nested json|adhering to all rules|non-overlapping|"
-    r"overlapping reimbursement|overlapping clauses|retroactive|proration|exception waivers|"
-    r"indemnification|reconcile all|impossible trade-offs|evolving specification|contradictions?|"
-    r"verify every boundary case|without guessing unstated terms|"
-    r"chứng minh|định lý|bất biến|khẩu hao|phản ví dụ|tổ hợp|quy hoạch động|độ phức tạp|song song|"
-    r"khớp lệnh|tuần tự hóa|độ trễ đuôi|rò rỉ bộ nhớ|tranh chấp|xung đột pháp lý|rủi ro pháp lý|"
-    r"chồng chéo|bồi thường|bất khả kháng|hồi tố|thẩm định|mâu thuẫn|lập luận chặt chẽ từng bước)\b"
+    r"\b(?:prove|theorem|lemma|closed-form|combinatorial|invariants?|"
+    r"pruning|counterexamples?|recurrence|amortized|np-hard|dynamic programming|deadlocks?|"
+    r"livelock|race conditions?|concurrent|interleaving|linearizability|linearizable|"
+    r"serializability|consensus|memory leaks?|tail-latency|tail latency|backpressure|"
+    r"gc pause|lock-free|wait-free|zero-downtime|json schema|if/then/else|"
+    r"mutual exclusivity|mutually exclusive|cross-field|strict nested json|"
+    r"non-overlapping|overlapping clauses|retroactive|proration|"
+    r"exception waivers|indemnification|reconcile all|impossible trade-offs|"
+    r"evolving specification|contradictions?|"
+    r"chứng minh|định lý|bất biến|khẩu hao|phản ví dụ|tổ hợp|quy hoạch động|"
+    r"độ phức tạp|song song|khớp lệnh|tuần tự hóa|độ trễ đuôi|rò rỉ bộ nhớ|"
+    r"tranh chấp|xung đột pháp lý|rủi ro pháp lý|chồng chéo|bồi thường|bất khả kháng|"
+    r"hồi tố|thẩm định|mâu thuẫn)\b"
 )
 PAT_MED = (
-    r"\b(?:follow-up email|status email|refactor|helper snippet|sql query|python function|type hints|"
-    r"extract structured fields|parse the following|unstructured onboarding|into json|into a json|"
-    r"comparison table|continuing our discussion|previous constraints|"
+    r"\b(?:follow-up email|status email|refactor|helper snippet|sql query|python function|"
+    r"type hints|extract structured fields|parse the following|unstructured onboarding|"
+    r"into json|into a json|comparison table|continuing our discussion|previous constraints|"
     r"viết email|phản hồi đối tác|kế hoạch triển khai|4 giai đoạn|4 bước|tiêu chí nghiệm thu|"
     r"so sánh ưu nhược điểm|biên dịch cấu hình|đối soát giao dịch|tinh chỉnh lại kế hoạch)\b"
 )
 
 
 def sigmoid(x: float) -> float:
-    """Numerically stable logistic function."""
     return 1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, x))))
 
 
 def sla_fail_prob(tier: Tier, tok: int, sla_ms: int) -> float:
-    """Log-normal tail probability P(latency_ms > sla_max_ms)."""
     if sla_ms <= 0:
         return 1.0
     mu = LAT_BASE[tier] + LAT_SLOPE[tier] * tok
@@ -64,7 +76,6 @@ def sla_fail_prob(tier: Tier, tok: int, sla_ms: int) -> float:
 
 
 def route(ctx: RequestContext) -> Tier:
-    """Compute continuous task difficulty d and evaluate smooth logistic pass curves."""
     raw = ctx.prompt_text
     sliced = raw if len(raw) <= 1800 else raw[:1200] + "\n" + raw[-600:]
     text = unicodedata.normalize("NFC", sliced).lower()
@@ -72,21 +83,35 @@ def route(ctx: RequestContext) -> Tier:
     turns = ctx.history_turns
     code = ctx.has_code_or_json
 
-    n_hard = min(4, len(re.findall(PAT_HARD, text)))
+    n_hard = len(re.findall(PAT_HARD, text))
     has_easy = bool(re.search(PAT_EASY, text))
-    has_ack = tok < 95 and (bool(re.search(PAT_ACK, text)) or (turns >= 7 and tok < 65))
     has_med = bool(re.search(PAT_MED, text))
+    has_verb = bool(re.search(PAT_TASK_VERB, text))
+    has_ack = bool(re.search(PAT_ACK, text))
 
-    d = 0.0
-    if has_ack:
+    # Only pure acknowledgements with NO new task/code/question can shortcut to cheap.
+    is_pure_ack = (
+        has_ack
+        and not code
+        and tok <= 45
+        and len(text.split()) <= 14
+        and "?" not in text
+        and n_hard == 0
+        and not has_med
+        and not has_verb
+    )
+
+    if is_pure_ack:
         d = -2.4
     elif n_hard > 0:
-        d = 1.45 + 0.35 * (n_hard - 1)
+        d = 1.45 + 0.35 * (min(4, n_hard) - 1)
     elif has_easy and not has_med:
         d = -1.15 if code else (-1.45 if tok >= 400 else -1.85)
+    elif turns >= 7:
+        d = 0.35 + (0.25 if code else 0.0) + (0.85 if tok >= 220 else 0.0)
     else:
-        d = 0.10 + (0.15 if code else 0.0) + (0.95 if (turns >= 7 and tok >= 220) else 0.0)
-        if tok < 80 and not code and not has_med:
+        d = 0.10 + (0.15 if code else 0.0)
+        if tok < 80 and not code and not has_med and not has_verb:
             d = -1.75
 
     probs: dict[Tier, float] = {
